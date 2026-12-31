@@ -81,7 +81,16 @@ export const apiClient = {
   updateQuizSchedule: (id: string, data: { startTime: string | null; endTime: string | null }) =>
     api.patch(`/quizzes/${id}/schedule`, data),
   deleteQuiz: (id: string) => api.delete(`/quizzes/${id}`),
-  submitQuiz: (quizId: string, data: { answers: Array<{ questionId: string; answer: string }>; startedAt?: string }) =>
+  submitQuiz: (
+    quizId: string,
+    data: {
+      answers: Array<{ questionId: string; answer: string }>;
+      startedAt?: string;
+      tabViolations?: number;
+      autoSubmitted?: boolean;
+      violationLogs?: Array<{ timestamp: string; reason: string }>;
+    }
+  ) =>
     api.post(`/quizzes/${quizId}/submit`, data),
 
   // AI Chat

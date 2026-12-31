@@ -15,7 +15,17 @@ const submitQuizSchema = z.object({
       answer: z.enum(['A', 'B', 'C', 'D', 'E'])
     })
   ),
-  startedAt: z.string().optional() // ISO string when student opened the quiz
+  startedAt: z.string().optional(), // ISO string when student opened the quiz
+  tabViolations: z.number().int().min(0).optional(),
+  autoSubmitted: z.boolean().optional(),
+  violationLogs: z
+    .array(
+      z.object({
+        timestamp: z.string(),
+        reason: z.string()
+      })
+    )
+    .optional()
 });
 
 export async function POST(
@@ -27,7 +37,7 @@ export async function POST(
     requireRole(user, 'mahasiswa');
 
     const body = await request.json();
-    const { answers, startedAt } = submitQuizSchema.parse(body);
+    const { answers, startedAt, tabViolations, autoSubmitted, violationLogs } = submitQuizSchema.parse(body);
 
     // Get quiz and questions
     const { data: quiz, error: quizError } = await supabase
@@ -104,18 +114,39 @@ export async function POST(
       }
     }
 
-    // Create submission (started_at = when student opened quiz, for duration tracking)
-    const { data: submission, error: submissionError } = await supabase
+    // Create submission (started_at for duration tracking, violation fields when DB supports them)
+    const baseInsertPayload = {
+      quiz_id: params.id,
+      student_id: user.id,
+      score: totalScore,
+      total_points: totalPoints,
+      ...(startedAt && { started_at: startedAt })
+    };
+
+    let { data: submission, error: submissionError } = await supabase
       .from('quiz_submissions')
       .insert({
-        quiz_id: params.id,
-        student_id: user.id,
-        score: totalScore,
-        total_points: totalPoints,
-        ...(startedAt && { started_at: startedAt })
+        ...baseInsertPayload,
+        tab_violations: tabViolations ?? 0,
+        auto_submitted: Boolean(autoSubmitted),
+        violation_logs: violationLogs ?? []
       })
       .select()
       .single();
+
+    // Backwards-compatible fallback if ADD_QUIZ_VIOLATIONS.sql migration has not been run yet
+    if (
+      submissionError &&
+      /tab_violations|auto_submitted|violation_logs|column/i.test(submissionError.message || '')
+    ) {
+      const retry = await supabase
+        .from('quiz_submissions')
+        .insert(baseInsertPayload)
+        .select()
+        .single();
+      submission = retry.data;
+      submissionError = retry.error;
+    }
 
     if (submissionError) {
       throw submissionError;

@@ -95,6 +95,7 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
   const submittingRef = useRef(false);
   const submittedRef = useRef(false);
   const violationCountRef = useRef(0);
+  const violationLogsRef = useRef<Array<{ timestamp: string; reason: string }>>([]);
   const lastViolationAtRef = useRef(0);
   const tabIdRef = useRef<string>('');
   const enteredFullscreenRef = useRef(false);
@@ -178,7 +179,10 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
 
       const response = await apiClient.submitQuiz(quizId, {
         answers: answerArray,
-        ...(quizOpenedAtRef.current && { startedAt: quizOpenedAtRef.current })
+        ...(quizOpenedAtRef.current && { startedAt: quizOpenedAtRef.current }),
+        tabViolations: violationCountRef.current,
+        autoSubmitted: forceAutoSubmit,
+        violationLogs: violationLogsRef.current
       });
       setSubmission(response.data.submission);
       setSubmitted(true);
@@ -327,6 +331,10 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
 
       const nextCount = violationCountRef.current + 1;
       violationCountRef.current = nextCount;
+      violationLogsRef.current = [
+        ...violationLogsRef.current,
+        { timestamp: new Date().toISOString(), reason }
+      ];
       setTabViolations(nextCount);
       setLastViolationReason(reason);
 

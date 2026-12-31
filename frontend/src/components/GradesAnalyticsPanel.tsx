@@ -55,6 +55,27 @@ export interface StudentGradeRecord {
   totalAssignments: number;
 }
 
+interface SubmissionBehaviorDetail {
+  id: string;
+  quizTitle: string;
+  score: number;
+  totalPoints: number;
+  percentage: number;
+  correctCount: number;
+  incorrectCount: number;
+  totalQuestions: number;
+  durationMinutes: number | null;
+  secondsPerQuestion: number | null;
+  medianDuration: number | null;
+  fairFastThreshold: number;
+  isTooFast: boolean;
+  tabViolations: number;
+  autoSubmitted: boolean;
+  violationLogs: Array<{ timestamp: string; reason: string }>;
+  aiChatCount: number;
+  submittedAt: string;
+}
+
 interface EnrichedStudent extends StudentGradeRecord {
   rank: number;
   quizAvg: number;
@@ -65,11 +86,13 @@ interface EnrichedStudent extends StudentGradeRecord {
   avgDurationMinutes: number | null;
   minDurationMinutes: number | null;
   violationCount: number;
+  autoSubmitCount: number;
   fastSuspiciousCount: number;
   needsReviewCount: number;
   aiStatus: 'done' | 'pending' | 'perfect' | 'none';
   riskLevel: 'high' | 'medium' | 'normal';
   riskReasons: string[];
+  submissionDetails: SubmissionBehaviorDetail[];
   gradeLetter: string;
 }
 
@@ -285,7 +308,9 @@ export default function GradesAnalyticsPanel({
       const minDurationMinutes = durations.length > 0 ? Math.min(...durations) : null;
 
       let fastSuspiciousCount = 0;
+      let autoSubmitCount = 0;
       const riskReasons: string[] = [];
+      const submissionDetails: SubmissionBehaviorDetail[] = [];
       let riskLevel: EnrichedStudent['riskLevel'] = 'normal';
 
       // Fair per-quiz anomaly evaluation (each submission compared ONLY to its own quiz baseline)
@@ -296,20 +321,58 @@ export default function GradesAnalyticsPanel({
         const dur = getDurationMinutes(sub);
         const pct = sub.total_points > 0 ? Math.round((sub.score / sub.total_points) * 100) : 0;
         const viol = Number(sub.tab_violations ?? sub.violation_count) || 0;
+        const autoSub = Boolean(sub.auto_submitted);
+        const logs = Array.isArray(sub.violation_logs) ? sub.violation_logs : [];
         const threshold = qMeta?.fairFastThreshold ?? 0.5;
+        const qCount = Number(sub.total_questions) || qMeta?.questionCount || 0;
+        const cCount = Number(sub.correct_count) || 0;
+        const iCount = typeof sub.incorrect_count === 'number'
+          ? sub.incorrect_count
+          : (sub.score < sub.total_points ? 1 : 0);
+        const secPerQ = dur !== null && qCount > 0 ? Math.round((dur * 60) / qCount) : null;
+        const isTooFast = dur !== null && dur < threshold && pct >= 70;
+
+        if (autoSub) autoSubmitCount += 1;
+
+        submissionDetails.push({
+          id: sub.id,
+          quizTitle: qTitle,
+          score: sub.score,
+          totalPoints: sub.total_points,
+          percentage: pct,
+          correctCount: cCount,
+          incorrectCount: iCount,
+          totalQuestions: qCount,
+          durationMinutes: dur,
+          secondsPerQuestion: secPerQ,
+          medianDuration: qMeta?.medianDuration ?? null,
+          fairFastThreshold: threshold,
+          isTooFast,
+          tabViolations: viol,
+          autoSubmitted: autoSub,
+          violationLogs: logs,
+          aiChatCount: Number(sub.ai_chat_count) || 0,
+          submittedAt: sub.submitted_at
+        });
 
         if (viol > 0) {
-          riskReasons.push(`[${qTitle}] Terdeteksi ${viol} pelanggaran tab/jendela`);
+          riskReasons.push(
+            `[${qTitle}] Keluar tab/jendela sebanyak ${viol}x${autoSub ? ' (Auto-Submit otomatis)' : ''}`
+          );
           riskLevel = 'high';
+        } else if (autoSub) {
+          riskReasons.push(`[${qTitle}] Quiz terkumpul otomatis (batas waktu / pelanggaran)`);
+          if (riskLevel === 'normal') riskLevel = 'medium';
         }
-        if (dur !== null && dur < threshold && pct >= 70) {
+        if (isTooFast) {
           fastSuspiciousCount += 1;
           const medianText =
             qMeta?.medianDuration !== null && qMeta?.medianDuration !== undefined
               ? `, median kelas ${qMeta.medianDuration} mnt`
               : '';
+          const paceText = secPerQ !== null ? ` (~${secPerQ} dtk/soal)` : '';
           riskReasons.push(
-            `[${qTitle}] Selesai ${dur} mnt (batas adil ${threshold} mnt${medianText}) • skor ${pct}%`
+            `[${qTitle}] Selesai ${dur} mnt${paceText} — di bawah batas wajar ${threshold} mnt${medianText} dengan skor ${pct}%`
           );
           riskLevel = 'high';
         }
@@ -359,11 +422,13 @@ export default function GradesAnalyticsPanel({
         avgDurationMinutes,
         minDurationMinutes,
         violationCount,
+        autoSubmitCount,
         fastSuspiciousCount,
         needsReviewCount,
         aiStatus,
         riskLevel,
         riskReasons,
+        submissionDetails,
         gradeLetter: getGradeLetter(averageScore)
       };
     });
@@ -1030,12 +1095,31 @@ export default function GradesAnalyticsPanel({
       {/* TAB 3: Behavior Analysis & Alerts */}
       {activeTab === 'behavior' && (
         <div className="space-y-6">
+          {/* Clear Explanation Box for Fairness Threshold */}
+          <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 space-y-1.5">
+            <p className="font-bold text-sm text-blue-950">Cara Sistem Menilai Kewajaran &amp; Peringatan Per Quiz</p>
+            <p>
+              <strong>Apa itu &ldquo;Batas Adil Cepat&rdquo;?</strong> Batas waktu minimum yang dianggap wajar untuk menyelesaikan <em>satu quiz tertentu</em> (bukan disamaratakan antar quiz):
+            </p>
+            <ul className="list-disc list-inside space-y-0.5 pl-1">
+              <li>
+                <strong>Standar dasar soal:</strong> minimal <strong>15 detik per soal</strong> (minimal 0,5 menit total).
+              </li>
+              <li>
+                <strong>Standar pembanding kelas:</strong> jika sudah ada <strong>≥ 3 mahasiswa</strong> dengan data durasi pada quiz tersebut, sistem membandingkan dengan <strong>35% dari median durasi kelas</strong> (nilai tengah kelas pada quiz yang sama).
+              </li>
+              <li>
+                <strong>Peringatan keluar tab/jendela:</strong> setiap kali mahasiswa pindah tab, meminimalkan browser, atau membuka jendela lain saat quiz aktif, kejadian + waktunya (WIB) dicatat otomatis dan tampil pada rincian di bawah.
+              </li>
+            </ul>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="card p-4 border-l-4 border-red-500">
               <p className="text-xs font-semibold text-red-600 uppercase">Risiko Tinggi / Indikasi Curiga</p>
               <p className="text-2xl font-bold text-gray-900 mt-1">{metrics.flaggedCount}</p>
               <p className="text-xs text-gray-500 mt-1">
-                Dievaluasi adil per quiz (di bawah batas durasi wajar quiz terkait atau pelanggaran tab/jendela).
+                Keluar tab/jendela saat quiz atau selesai terlalu cepat dengan skor ≥ 70%.
               </p>
             </div>
             <div className="card p-4 border-l-4 border-amber-500">
@@ -1057,13 +1141,13 @@ export default function GradesAnalyticsPanel({
           </div>
 
           <div className="card p-5">
-            <h3 className="text-lg font-bold text-gray-900 mb-3">Daftar Peringatan & Analisis Perilaku</h3>
+            <h3 className="text-lg font-bold text-gray-900 mb-3">Rincian Peringatan &amp; Analisis Perilaku Per Quiz</h3>
             {enrichedStudents.filter((s) => s.riskLevel !== 'normal').length === 0 ? (
               <div className="text-center py-8 text-sm text-emerald-700 bg-emerald-50 rounded-lg">
                 Tidak ada peringatan perilaku atau indikasi kecurangan terdeteksi saat ini.
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-4">
                 {enrichedStudents
                   .filter((s) => s.riskLevel !== 'normal')
                   .sort((a, b) => {
@@ -1073,35 +1157,113 @@ export default function GradesAnalyticsPanel({
                   .map((s) => (
                     <div
                       key={s.id}
-                      onClick={() => onSelectStudent({ id: s.id, name: s.name, email: s.email })}
-                      className={`p-4 rounded-lg border cursor-pointer transition-colors ${
+                      className={`p-4 rounded-xl border transition-colors ${
                         s.riskLevel === 'high'
-                          ? 'bg-red-50 border-red-200 hover:bg-red-100'
-                          : 'bg-amber-50 border-amber-200 hover:bg-amber-100'
+                          ? 'bg-red-50/70 border-red-200'
+                          : 'bg-amber-50/70 border-amber-200'
                       }`}
                     >
-                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 pb-3 border-b border-black/10">
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-gray-900">{s.name}</span>
                             <span className={`px-2 py-0.5 rounded text-xs font-semibold ${
                               s.riskLevel === 'high' ? 'bg-red-200 text-red-800' : 'bg-amber-200 text-amber-800'
                             }`}>
                               {s.riskLevel === 'high' ? 'Peringatan Tinggi' : 'Perlu Perhatian'}
                             </span>
+                            {s.violationCount > 0 && (
+                              <span className="px-2 py-0.5 rounded text-xs font-semibold bg-red-600 text-white">
+                                Keluar Tab: {s.violationCount}x
+                              </span>
+                            )}
+                            {s.autoSubmitCount > 0 && (
+                              <span className="px-2 py-0.5 rounded text-xs font-semibold bg-gray-800 text-white">
+                                Auto-Submit
+                              </span>
+                            )}
                           </div>
-                          <p className="text-xs text-gray-600">{s.email}</p>
-                          <ul className="mt-2 space-y-1 text-xs text-gray-800 list-disc list-inside">
-                            {s.riskReasons.map((reason, idx) => (
-                              <li key={idx}>{reason}</li>
-                            ))}
-                          </ul>
+                          <p className="text-xs text-gray-600 mt-0.5">{s.email}</p>
                         </div>
-                        <div className="text-left sm:text-right shrink-0">
-                          <p className="text-lg font-bold text-gray-900">{s.averageScore}%</p>
-                          <p className="text-xs text-gray-600">Peringkat #{s.rank}</p>
-                          <p className="text-xs text-primary-600 mt-1">Lihat detail →</p>
+                        <div className="flex sm:flex-col items-center sm:items-end gap-2 sm:gap-0.5 shrink-0">
+                          <p className="text-lg font-bold text-gray-900">{s.averageScore}% <span className="text-xs font-normal text-gray-600">(#{s.rank})</span></p>
+                          <button
+                            type="button"
+                            onClick={() => onSelectStudent({ id: s.id, name: s.name, email: s.email })}
+                            className="text-xs font-semibold text-primary-700 hover:underline"
+                          >
+                            Lihat Detail Jawaban →
+                          </button>
                         </div>
+                      </div>
+
+                      {/* Ringkasan Alasan Peringatan */}
+                      <ul className="mt-3 space-y-1 text-xs text-gray-800 list-disc list-inside">
+                        {s.riskReasons.map((reason, idx) => (
+                          <li key={idx}>{reason}</li>
+                        ))}
+                      </ul>
+
+                      {/* Detail Per-Quiz & Log Keluar Tab */}
+                      <div className="mt-3 space-y-2">
+                        {s.submissionDetails.map((detail) => (
+                          <div key={detail.id} className="bg-white/90 rounded-lg border border-gray-200 p-3 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                              <span className="font-bold text-gray-900">{detail.quizTitle}</span>
+                              <span className={`px-2 py-0.5 rounded font-semibold ${getScoreBadgeClass(detail.percentage)}`}>
+                                Skor {detail.score}/{detail.totalPoints} ({detail.percentage}%)
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-x-4 gap-y-1 text-gray-700">
+                              <span>
+                                Jawaban: <strong className="text-emerald-700">{detail.correctCount} benar</strong>,{' '}
+                                <strong className="text-red-700">{detail.incorrectCount} salah</strong>
+                                {detail.totalQuestions > 0 ? ` (dari ${detail.totalQuestions} soal)` : ''}
+                              </span>
+                              <span>
+                                Durasi:{' '}
+                                <strong>
+                                  {detail.durationMinutes !== null ? `${detail.durationMinutes} mnt` : '—'}
+                                </strong>
+                                {detail.secondsPerQuestion !== null ? ` (~${detail.secondsPerQuestion} dtk/soal)` : ''}
+                                {detail.medianDuration !== null ? ` • Median kelas: ${detail.medianDuration} mnt` : ''}
+                              </span>
+                              <span>
+                                Diskusi AI: <strong>{detail.aiChatCount}</strong>
+                                {detail.incorrectCount > 0 && detail.aiChatCount === 0 ? ' (belum mulai)' : ''}
+                              </span>
+                            </div>
+
+                            {detail.tabViolations > 0 && (
+                              <div className="mt-2 p-2 rounded bg-red-50 border border-red-200">
+                                <p className="font-semibold text-red-800 mb-1">
+                                  Log Keluar Tab / Jendela ({detail.tabViolations} kejadian{detail.autoSubmitted ? ' — Auto-Submit' : ''}):
+                                </p>
+                                {detail.violationLogs.length > 0 ? (
+                                  <ul className="space-y-0.5 text-red-700">
+                                    {detail.violationLogs.map((log, lIdx) => (
+                                      <li key={lIdx}>
+                                        <span className="font-mono font-semibold">
+                                          {new Date(log.timestamp).toLocaleTimeString('id-ID', {
+                                            timeZone: 'Asia/Jakarta',
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                            second: '2-digit'
+                                          })} WIB
+                                        </span>{' '}
+                                        — {log.reason}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <p className="text-red-700">
+                                    Terdeteksi {detail.tabViolations} kali meninggalkan fokus quiz.
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ))}
                       </div>
                     </div>
                   ))}
