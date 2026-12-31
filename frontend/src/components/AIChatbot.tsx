@@ -25,6 +25,53 @@ interface ChatSession {
   started_at: string;
 }
 
+/**
+ * Cleanly render AI message text without raw Markdown symbols (**, *, ###, `, __).
+ * Safe React rendering (no dangerouslySetInnerHTML).
+ */
+function renderInlineCleanText(text: string) {
+  const tokens = text.split(/(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return <strong key={idx}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith('__') && token.endsWith('__') && token.length > 4) {
+      return <strong key={idx}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      return <span key={idx} className="font-medium">{token.slice(1, -1)}</span>;
+    }
+    if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
+      return <em key={idx}>{token.slice(1, -1)}</em>;
+    }
+    return <span key={idx}>{token.replace(/\*{2,}/g, '')}</span>;
+  });
+}
+
+function renderMessageContent(content: string) {
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  return (
+    <div className="space-y-1 break-words leading-relaxed">
+      {lines.map((rawLine, index) => {
+        const line = rawLine.replace(/^\s{0,3}#{1,6}\s*/, '');
+        if (!line.trim()) {
+          return <div key={index} className="h-1" />;
+        }
+        const bulletMatch = line.match(/^\s*[\*\-•]\s+(.*)$/);
+        if (bulletMatch) {
+          return (
+            <div key={index} className="flex items-start gap-2 pl-1">
+              <span className="mt-0.5 text-gray-500">•</span>
+              <span>{renderInlineCleanText(bulletMatch[1])}</span>
+            </div>
+          );
+        }
+        return <p key={index}>{renderInlineCleanText(line)}</p>;
+      })}
+    </div>
+  );
+}
+
 export default function AIChatbot({
   submissionId,
   questionId,
@@ -145,7 +192,9 @@ export default function AIChatbot({
                     : 'bg-gray-100 text-gray-800'
                 }`}
               >
-                <p className="whitespace-pre-wrap">{message.content}</p>
+                {message.role === 'assistant'
+                  ? renderMessageContent(message.content)
+                  : <p className="whitespace-pre-wrap break-words">{message.content}</p>}
               </div>
             </div>
           ))}

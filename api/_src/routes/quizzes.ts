@@ -615,9 +615,10 @@ router.post(
         points_earned: ar.points_earned
       }));
 
-      const { error: answersError } = await supabase
+      const { data: insertedAnswers, error: answersError } = await supabase
         .from('quiz_answers')
-        .insert(answersData);
+        .insert(answersData)
+        .select();
 
       if (answersError) {
         // Rollback submission
@@ -625,10 +626,39 @@ router.post(
         throw answersError;
       }
 
+      const questionMap = new Map(questions.map((q: any) => [q.id, q]));
+      const detailedAnswers = (insertedAnswers || [])
+        .map((ans: any) => {
+          const q = questionMap.get(ans.question_id);
+          return {
+            ...ans,
+            quiz_questions: q
+              ? {
+                  id: q.id,
+                  question_text: q.question_text,
+                  option_a: q.option_a,
+                  option_b: q.option_b,
+                  option_c: q.option_c,
+                  option_d: q.option_d,
+                  option_e: q.option_e,
+                  correct_answer: q.correct_answer,
+                  points: q.points,
+                  order_index: q.order_index
+                }
+              : null
+          };
+        })
+        .sort((a: any, b: any) => {
+          const orderA = a.quiz_questions?.order_index ?? 0;
+          const orderB = b.quiz_questions?.order_index ?? 0;
+          return orderA - orderB;
+        });
+
       res.status(201).json({
         message: 'Quiz submitted successfully',
         submission: {
           ...submission,
+          answers: detailedAnswers,
           incorrectQuestions: incorrectQuestions.length > 0 ? incorrectQuestions : undefined,
           extractedText: classData?.extracted_text || null // Include extracted text for AI chatbot
         }

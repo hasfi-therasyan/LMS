@@ -104,17 +104,25 @@ export async function POST(
     const questionIndex = allQuestions?.findIndex(q => q.question_text === question.question_text) ?? -1;
     const questionNumber = questionIndex >= 0 ? questionIndex + 1 : 1;
 
-    // Check if user's message contains the correct answer
-    const correctAnswer = question.correct_answer;
-    const userMessageUpper = content.toUpperCase().trim();
-    const correctAnswerDetected = 
-      userMessageUpper === correctAnswer ||
-      userMessageUpper.includes(`ANSWER IS ${correctAnswer}`) ||
-      userMessageUpper.includes(`THE ANSWER IS ${correctAnswer}`) ||
-      userMessageUpper.includes(`IT'S ${correctAnswer}`) ||
-      userMessageUpper.includes(`IT IS ${correctAnswer}`) ||
-      userMessageUpper.includes(`CORRECT ANSWER IS ${correctAnswer}`) ||
-      (userMessageUpper.length === 1 && userMessageUpper === correctAnswer);
+    // Check if user's message matches the correct answer (letter, phrasing, or option text)
+    const correctAnswer = String(question.correct_answer || '').toUpperCase().trim();
+    const correctOptionText = String(question[`option_${correctAnswer.toLowerCase()}`] || '');
+    const normalizeText = (value: string) =>
+      value.toLowerCase().replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const normalizedMsg = normalizeText(content);
+    const normalizedOption = normalizeText(correctOptionText);
+    const optionKeywords = normalizedOption
+      .split(' ')
+      .filter((w) => w.length >= 4);
+    const matchedKeywords = optionKeywords.filter((w) => normalizedMsg.includes(w));
+    const keywordMatch =
+      optionKeywords.length >= 2 &&
+      matchedKeywords.length / optionKeywords.length >= 0.7;
+    const exactLetterMatch = new RegExp(`^\\s*(opsi|pilihan|jawaban|jawabannya|answer|it'?s)?\\s*(adalah|is|=|:)?\\s*${correctAnswer}\\s*[\\.)\\!]?\\s*$`, 'i').test(content);
+    const directTextMatch =
+      normalizedOption.length >= 4 && normalizedMsg.includes(normalizedOption);
+    const correctAnswerDetected =
+      exactLetterMatch || directTextMatch || keywordMatch;
 
     // Build context
     let context = buildAIContext(
@@ -137,10 +145,15 @@ export async function POST(
       content
     });
 
-    // Add special instruction if correct answer detected — do NOT tell AI to state the answer
+    // Add special instruction if correct answer detected
     if (correctAnswerDetected) {
-      context += `\n\n🎯 Mahasiswa baru saja menulis jawaban yang benar dalam pesan mereka (sistem mendeteksi otomatis).
-        Anda HARUS: (1) Puji dengan antusias, misalnya "Bagus sekali! Jawabanmu benar!" (2) Konfirmasi pemahaman mereka. (3) Tanyakan apakah ada pertanyaan lain. JANGAN tulis atau sebut huruf jawaban (A/B/C/D/E) dalam respons—cukup puji dan tutup diskusi. BAHASA INDONESIA.`;
+      context += `\n\nPENTING: Sistem mendeteksi bahwa jawaban mahasiswa sudah benar!
+Anda HARUS:
+1. Puji dengan antusias, misalnya: "Bagus sekali! Jawabanmu benar!"
+2. Konfirmasi singkat mengapa pemahaman mereka sudah tepat.
+3. WAJIB beri perintah penutup yang jelas: minta mahasiswa mengambil screenshot hasil akhir percakapan ini dan memberikannya kepada dosen yang berkaitan sebagai bukti penyelesaian diskusi.
+4. Tanyakan apakah ada hal lain yang ingin ditanyakan.
+Gunakan teks biasa yang rapi dalam BAHASA INDONESIA tanpa simbol Markdown (tanpa **, *, ###, \`).`;
     }
 
     // Generate AI response

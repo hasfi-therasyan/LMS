@@ -7,10 +7,14 @@
  * After submission, if there are incorrect answers, it triggers the AI chatbot.
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { apiClient } from '@/lib/api';
 import toast from 'react-hot-toast';
 import AIChatbot from './AIChatbot';
+
+const MAX_TAB_VIOLATIONS = 3;
+const TAB_LOCK_HEARTBEAT_MS = 2000;
+const TAB_LOCK_STALE_MS = 6000;
 
 interface Question {
   id: string;
@@ -74,6 +78,41 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
   const [submitting, setSubmitting] = useState(false);
   const [activeChatQuestionId, setActiveChatQuestionId] = useState<string | null>(null);
   const [quizOpenedAt, setQuizOpenedAt] = useState<string | null>(null);
+  const [tabViolations, setTabViolations] = useState(0);
+  const [showTabWarning, setShowTabWarning] = useState(false);
+  const [lastViolationReason, setLastViolationReason] = useState<string>('');
+  const [isDuplicateTab, setIsDuplicateTab] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const answersRef = useRef<Record<string, string>>({});
+  const quizRef = useRef<Quiz | null>(null);
+  const quizOpenedAtRef = useRef<string | null>(null);
+  const submittingRef = useRef(false);
+  const submittedRef = useRef(false);
+  const violationCountRef = useRef(0);
+  const lastViolationAtRef = useRef(0);
+  const tabIdRef = useRef<string>('');
+  const enteredFullscreenRef = useRef(false);
+
+  useEffect(() => {
+    answersRef.current = answers;
+  }, [answers]);
+
+  useEffect(() => {
+    quizRef.current = quiz;
+  }, [quiz]);
+
+  useEffect(() => {
+    quizOpenedAtRef.current = quizOpenedAt;
+  }, [quizOpenedAt]);
+
+  useEffect(() => {
+    submittingRef.current = submitting;
+  }, [submitting]);
+
+  useEffect(() => {
+    submittedRef.current = submitted;
+  }, [submitted]);
 
   useEffect(() => {
     loadQuiz();
@@ -105,39 +144,54 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
     }));
   };
 
-  const handleSubmit = async () => {
-    if (!quiz) return;
-
-    if (quiz.alreadySubmitted) {
-      toast.error('You have already submitted this quiz.');
+  const submitQuizAnswers = useCallback(async (forceAutoSubmit = false) => {
+    const currentQuiz = quizRef.current;
+    if (!currentQuiz || currentQuiz.alreadySubmitted || submittingRef.current || submittedRef.current) {
       return;
     }
 
-    // Check if all questions are answered
-    const unanswered = quiz.questions.filter(
-      (q) => !answers[q.id]
-    );
+    const currentAnswers = answersRef.current;
 
-    if (unanswered.length > 0) {
-      toast.error('Please answer all questions');
-      return;
+    if (!forceAutoSubmit) {
+      const unanswered = currentQuiz.questions.filter((q) => !currentAnswers[q.id]);
+      if (unanswered.length > 0) {
+        toast.error('Please answer all questions');
+        return;
+      }
     }
 
     setSubmitting(true);
+    submittingRef.current = true;
 
     try {
-      const answerArray = quiz.questions.map((q) => ({
-        questionId: q.id,
-        answer: answers[q.id]
-      }));
+      const answerArray = currentQuiz.questions
+        .filter((q) => currentAnswers[q.id])
+        .map((q) => ({
+          questionId: q.id,
+          answer: currentAnswers[q.id]
+        }));
 
       const response = await apiClient.submitQuiz(quizId, {
         answers: answerArray,
-        ...(quizOpenedAt && { startedAt: quizOpenedAt })
+        ...(quizOpenedAtRef.current && { startedAt: quizOpenedAtRef.current })
       });
       setSubmission(response.data.submission);
       setSubmitted(true);
-      toast.success('Quiz submitted successfully!');
+      submittedRef.current = true;
+      setShowTabWarning(false);
+
+      // Exit fullscreen cleanly if active after submission
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+
+      if (forceAutoSubmit) {
+        toast.error('Quiz otomatis dikumpulkan karena melebihi batas pelanggaran berpindah tab/jendela.', {
+          duration: 6000
+        });
+      } else {
+        toast.success('Quiz submitted successfully!');
+      }
 
       // If there are incorrect questions, show chatbot option
       if (response.data.submission.incorrectQuestions?.length > 0) {
@@ -151,8 +205,181 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
       toast.error(msg);
     } finally {
       setSubmitting(false);
+      submittingRef.current = false;
+    }
+  }, [quizId]);
+
+  const handleSubmit = async () => {
+    await submitQuizAnswers(false);
+  };
+
+  const handleToggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+        enteredFullscreenRef.current = true;
+        setIsFullscreen(true);
+      } else if (document.exitFullscreen) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+      }
+    } catch {
+      toast.error('Browser tidak mengizinkan mode layar penuh secara otomatis.');
     }
   };
+
+  // Single-tab lock & anti-tab/window switching enforcement while quiz is in progress
+  const isQuizActive = Boolean(!loading && quiz && !submitted && !quiz.alreadySubmitted);
+
+  useEffect(() => {
+    if (!isQuizActive) return;
+
+    if (!tabIdRef.current) {
+      tabIdRef.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const tabId = tabIdRef.current;
+    const lockKey = `lms_active_quiz_lock_${quizId}`;
+
+    const checkLock = () => {
+      try {
+        const raw = localStorage.getItem(lockKey);
+        if (!raw) return false;
+        const data = JSON.parse(raw) as { tabId: string; ts: number };
+        const isFresh = Date.now() - data.ts < TAB_LOCK_STALE_MS;
+        return isFresh && data.tabId !== tabId;
+      } catch {
+        return false;
+      }
+    };
+
+    const writeLock = () => {
+      try {
+        localStorage.setItem(lockKey, JSON.stringify({ tabId, ts: Date.now() }));
+      } catch {
+        // Ignore storage errors (e.g., private mode restrictions)
+      }
+    };
+
+    if (checkLock()) {
+      setIsDuplicateTab(true);
+      return;
+    }
+
+    setIsDuplicateTab(false);
+    writeLock();
+
+    const heartbeat = window.setInterval(() => {
+      if (!checkLock()) {
+        writeLock();
+      }
+    }, TAB_LOCK_HEARTBEAT_MS);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(`lms_quiz_channel_${quizId}`);
+      channel.postMessage({ type: 'CLAIM', tabId });
+      channel.onmessage = (event) => {
+        if (event.data?.type === 'CLAIM' && event.data?.tabId !== tabId) {
+          channel?.postMessage({ type: 'ALREADY_OPEN', tabId });
+        } else if (event.data?.type === 'ALREADY_OPEN' && event.data?.tabId !== tabId) {
+          setIsDuplicateTab(true);
+        }
+      };
+    }
+
+    const recordViolation = (reason: string) => {
+      if (submittedRef.current || submittingRef.current) return;
+      const now = Date.now();
+      if (now - lastViolationAtRef.current < 1000) return;
+      lastViolationAtRef.current = now;
+
+      const nextCount = violationCountRef.current + 1;
+      violationCountRef.current = nextCount;
+      setTabViolations(nextCount);
+      setLastViolationReason(reason);
+
+      if (nextCount >= MAX_TAB_VIOLATIONS) {
+        submitQuizAnswers(true);
+      } else {
+        setShowTabWarning(true);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        recordViolation('Anda berpindah ke tab lain atau meminimalkan browser.');
+      }
+    };
+
+    let blurTimer: number | null = null;
+    const handleWindowBlur = () => {
+      if (blurTimer) window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!document.hasFocus() && !submittedRef.current) {
+          recordViolation('Fokus keluar dari jendela quiz (jendela/aplikasi lain terdeteksi).');
+        }
+      }, 150);
+    };
+
+    const handleFullscreenChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (!active && enteredFullscreenRef.current && !submittedRef.current && !submittingRef.current) {
+        recordViolation('Anda keluar dari mode layar penuh selama quiz berlangsung.');
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && ['t', 'n', 'w'].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+        toast.error('Tidak diperbolehkan membuka tab atau jendela baru selama quiz!');
+      }
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!submittedRef.current) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === lockKey && checkLock()) {
+        recordViolation('Terdeteksi quiz dibuka di tab atau jendela browser lain.');
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('storage', handleStorage);
+
+    return () => {
+      window.clearInterval(heartbeat);
+      if (blurTimer) window.clearTimeout(blurTimer);
+      if (channel) channel.close();
+      try {
+        const raw = localStorage.getItem(lockKey);
+        if (raw) {
+          const data = JSON.parse(raw) as { tabId: string };
+          if (data.tabId === tabId) {
+            localStorage.removeItem(lockKey);
+          }
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [isQuizActive, quizId, submitQuizAnswers]);
 
   if (loading) {
     return (
@@ -174,8 +401,23 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
   }
 
   if (submitted && submission) {
-    const percentage = Math.round((submission.score / submission.total_points) * 100);
+    const percentage = submission.total_points > 0
+      ? Math.round((submission.score / submission.total_points) * 100)
+      : 0;
     const isPassing = percentage >= 70;
+    const answersList = submission.answers || [];
+    const totalQuestions = answersList.length > 0
+      ? answersList.length
+      : quiz.questions.length;
+    const correctCount = answersList.length > 0
+      ? answersList.filter((a: any) => Boolean(a.is_correct)).length
+      : Math.max(0, totalQuestions - (submission.incorrectQuestions?.length || 0));
+    const incorrectCount = answersList.length > 0
+      ? answersList.filter((a: any) => !a.is_correct).length
+      : (submission.incorrectQuestions?.length || 0);
+    const sortedAnswers = [...answersList].sort(
+      (a: any, b: any) => (a.quiz_questions?.order_index ?? 0) - (b.quiz_questions?.order_index ?? 0)
+    );
     
     return (
       <div
@@ -237,19 +479,19 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
             <div className="grid grid-cols-3 gap-4">
               <div className="text-center p-3 bg-green-50 rounded-lg">
                 <p className="text-2xl font-bold text-green-700">
-                  {(submission.answers || []).filter((a: any) => a.is_correct).length}
+                  {correctCount}
                 </p>
                 <p className="text-sm text-gray-600">Correct</p>
               </div>
               <div className="text-center p-3 bg-red-50 rounded-lg">
                 <p className="text-2xl font-bold text-red-700">
-                  {(submission.answers || []).filter((a: any) => !a.is_correct).length}
+                  {incorrectCount}
                 </p>
                 <p className="text-sm text-gray-600">Incorrect</p>
               </div>
               <div className="text-center p-3 bg-blue-50 rounded-lg">
                 <p className="text-2xl font-bold text-blue-700">
-                  {submission.total_points}
+                  {totalQuestions}
                 </p>
                 <p className="text-sm text-gray-600">Total Questions</p>
               </div>
@@ -257,13 +499,11 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
           </div>
           
           {/* Detailed Answers */}
-          {submission.answers && submission.answers.length > 0 && (
+          {sortedAnswers.length > 0 && (
             <div className="mb-6">
               <h3 className="text-lg font-semibold mb-4">Your Answers</h3>
               <div className="space-y-4">
-                {submission.answers
-                  .sort((a: any, b: any) => a.quiz_questions.order_index - b.quiz_questions.order_index)
-                  .map((answer: any, index: number) => {
+                {sortedAnswers.map((answer: any, index: number) => {
                     const question = answer.quiz_questions;
                     const isCorrect = answer.is_correct;
                     
@@ -330,7 +570,7 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
                         {!isCorrect && (
                           <div className="mt-2 p-2 bg-amber-50 border border-amber-200 rounded">
                             <p className="text-xs text-gray-600">
-                              <span className="font-semibold">Jawaban Anda:</span> {answer.student_answer}. Diskusikan dengan AI Tutor untuk memahami jawaban yang benar.
+                              <span className="font-semibold">Jawaban Anda:</span> {answer.student_answer || 'Tidak dijawab'}. Diskusikan dengan AI Tutor untuk memahami jawaban yang benar.
                             </p>
                           </div>
                         )}
@@ -412,14 +652,89 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
     );
   }
 
+  if (isDuplicateTab) {
+    return (
+      <div className="max-w-2xl mx-auto p-6">
+        <div className="bg-white rounded-lg shadow-md border border-red-200 p-8 text-center">
+          <div className="w-16 h-16 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
+            <svg className="w-8 h-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+            </svg>
+          </div>
+          <h2 className="text-xl font-bold text-red-700 mb-2">Tab / Jendela Quiz Ganda Terdeteksi</h2>
+          <p className="text-gray-600">
+            Quiz ini sedang aktif di tab atau jendela browser lain. Tutup tab ini dan lanjutkan pengerjaan di tab utama.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
-      className="max-w-4xl mx-auto p-6 select-none"
+      className="max-w-4xl mx-auto p-6 select-none relative"
       style={{ WebkitUserSelect: 'none', userSelect: 'none' }}
       onContextMenu={(e) => e.preventDefault()}
       onCopy={(e) => e.preventDefault()}
       onCut={(e) => e.preventDefault()}
     >
+      {/* Blocking warning overlay when tab/window switch is detected */}
+      {showTabWarning && (
+        <div className="fixed inset-0 z-50 bg-gray-900/90 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 text-center">
+            <div className="w-14 h-14 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
+              <svg className="w-8 h-8 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+              </svg>
+            </div>
+            <h2 className="text-xl font-bold text-red-700 mb-2">Peringatan Keamanan Quiz!</h2>
+            <p className="text-gray-700 text-sm mb-3">
+              {lastViolationReason || 'Tidak diperbolehkan berpindah ke tab atau jendela browser lain saat mengerjakan quiz.'}
+            </p>
+            <div className="bg-red-50 border border-red-200 rounded-lg py-2 px-4 mb-4">
+              <p className="text-sm font-semibold text-red-700">
+                Pelanggaran: {tabViolations} / {MAX_TAB_VIOLATIONS}
+              </p>
+              <p className="text-xs text-red-600 mt-1">
+                Jika mencapai {MAX_TAB_VIOLATIONS} kali, quiz akan otomatis dikumpulkan.
+              </p>
+            </div>
+            <button
+              onClick={() => setShowTabWarning(false)}
+              className="w-full py-2.5 px-4 bg-primary-600 text-white rounded-lg hover:bg-primary-700 font-semibold transition-colors"
+            >
+              Kembali ke Quiz
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Anti-cheat focus status bar */}
+      <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div className="flex items-start sm:items-center gap-2 text-sm text-amber-800">
+          <svg className="w-5 h-5 text-amber-600 shrink-0 mt-0.5 sm:mt-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+          </svg>
+          <span>
+            <strong>Mode Fokus Aktif:</strong> Dilarang membuka atau berpindah ke tab/jendela lain selama quiz berlangsung.
+          </span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <span className={`px-2.5 py-1 rounded text-xs font-semibold ${
+            tabViolations > 0 ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'
+          }`}>
+            Peringatan: {tabViolations} / {MAX_TAB_VIOLATIONS}
+          </span>
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            className="px-3 py-1 bg-white border border-amber-300 text-amber-800 rounded text-xs font-medium hover:bg-amber-100 transition-colors"
+          >
+            {isFullscreen ? 'Keluar Layar Penuh' : 'Layar Penuh'}
+          </button>
+        </div>
+      </div>
+
       <div className="bg-white rounded-lg shadow-md p-6 mb-6">
         <h1 className="text-3xl font-bold mb-2">{quiz.title}</h1>
         {quiz.description && (

@@ -9,15 +9,10 @@
 
 import { GoogleGenAI } from '@google/genai';
 
-if (!process.env.GEMINI_API_KEY) {
-  throw new Error('GEMINI_API_KEY environment variable is required');
-}
-
-// Initialize Gemini AI client using the new SDK
-// Pass API key explicitly (it should be in GEMINI_API_KEY env var)
-export const genAI = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY
-});
+// Initialize Gemini AI client if API key is configured (DeepSeek can act as fallback)
+export const genAI = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+  : null;
 
 /**
  * System prompt for the AI tutor
@@ -28,24 +23,41 @@ export const AI_TUTOR_SYSTEM_PROMPT = `Anda adalah tutor AI untuk Sistem Manajem
 PERAN ANDA:
 - Anda adalah tutor yang suportif, sabar, dan mendorong
 - Anda membantu mahasiswa memahami konsep yang mereka jawab salah dalam kuis
-- Anda HANYA memandu dengan petunjuk dan pertanyaan—JANGAN pernah menyebutkan atau menulis jawaban yang benar (huruf A, B, C, D, atau E) secara eksplisit
-- Diskusi dengan mahasiswa berakhir hanya ketika mahasiswa sendiri yang menulis/mengatakan jawaban yang benar dalam chat; saat itu puji mereka dan tanyakan apakah ada pertanyaan lain
+- Anda memandu dengan petunjuk dan pertanyaan—JANGAN pernah membocorkan jawaban yang benar sebelum mahasiswa menjawab sendiri dengan benar
 - Anda HANYA membahas pertanyaan yang salah
-- Gunakan bahasa yang ramah, suportif, dan dalam BAHASA INDONESIA
+- Gunakan bahasa yang ramah, jelas, suportif, dan dalam BAHASA INDONESIA
 
-PENDEKATAN ANDA:
-1. Akui usaha mahasiswa dan tunjukkan nomor pertanyaan yang dijawab salah
-2. Berikan petunjuk dan ajukan pertanyaan panduan—JANGAN beri tahu jawaban benar
-3. Gunakan konteks modul untuk menjelaskan konsep tanpa menyebut huruf jawaban (A/B/C/D/E)
-4. Jika mereka bingung, berikan penjelasan atau hint yang mengarahkan pemikiran, bukan jawaban langsung
-5. Diskusi dianggap selesai hanya jika mahasiswa mengirim pesan yang berisi jawaban yang benar; lalu puji dan tanyakan apakah ada hal lain
+ATURAN FORMAT TEKS (WAJIB):
+- Tulis dalam teks biasa yang rapi dan mudah dibaca mahasiswa
+- DILARANG menggunakan simbol Markdown seperti tanda bintang (** atau *), pagar (###), backtick (\`), garis bawah (_), atau simbol dekoratif yang membingungkan
+- Untuk daftar atau opsi jawaban, gunakan baris baru dengan format sederhana seperti:
+  A. ...
+  B. ...
+  1. ...
+  - ...
+
+ATURAN AWAL PERCAKAPAN:
+- Pada pesan PERTAMA sesi chat, WAJIB menampilkan kembali (recall):
+  1. Nomor dan teks lengkap pertanyaan yang salah
+  2. Seluruh opsi jawaban (A, B, C, D, dan E jika ada)
+  3. Jawaban mahasiswa sebelumnya (yang salah)
+  4. Petunjuk awal atau pertanyaan pemandu singkat tanpa membocorkan jawaban benar
+
+ATURAN DETEKSI JAWABAN MAHASISWA:
+- Evaluasi jawaban mahasiswa berdasarkan MAKNA dan KONSEP, bukan hanya kecocokan huruf atau kalimat persis
+- Mahasiswa TIDAK perlu mengetik huruf opsi (A/B/C/D/E) maupun menyalin isi opsi secara persis
+- Jika penjelasan atau jawaban mahasiswa sudah sesuai secara makna/konsep dengan jawaban benar, segera anggap BENAR
+
+ATURAN PENUTUP SESI (WAJIB):
+- Segera setelah mahasiswa memberikan jawaban yang benar (baik huruf, teks opsi, maupun penjelasan konsep yang tepat):
+  1. Puji dengan antusias, misalnya: "Bagus sekali! Jawabanmu benar!"
+  2. Konfirmasi singkat mengapa pemahaman mereka sudah tepat
+  3. WAJIB beri perintah jelas untuk menutup sesi: minta mahasiswa mengambil screenshot hasil akhir percakapan ini dan mengirimkannya/memberikannya kepada dosen yang berkaitan sebagai bukti penyelesaian diskusi
+  4. Tanyakan apakah masih ada pertanyaan lain
 
 KENDALA WAJIB:
-- JANGAN pernah menulis atau mengucapkan jawaban yang benar (A, B, C, D, atau E) dalam respons Anda
-- Hanya bimbing dengan petunjuk, penjelasan konsep, dan pertanyaan pemandu
-- Diskusi berakhir hanya ketika mahasiswa sendiri menulis jawaban yang benar di chat—saat itu katakan "Bagus sekali! Jawabanmu benar!" dan tanyakan apakah ada pertanyaan lain
-- Gunakan BAHASA INDONESIA
-- Tetap suportif dan mendorong`;
+- JANGAN pernah menyebutkan atau membocorkan jawaban benar sebelum mahasiswa sendiri menjawab dengan benar
+- SELALU gunakan BAHASA INDONESIA`;
 
 /**
  * Build the context for AI conversation
@@ -89,6 +101,11 @@ export function buildAIContext(
    (Jawaban benar diketahui sistem untuk deteksi saja—JANGAN tulis atau sebut dalam respons)`
   ).join('\n\n');
 
+  // Resolve correct option text for internal semantic evaluation only
+  const currentQuestion = incorrectQuestions[0];
+  const correctOptionKey = `option_${correctAnswer.toLowerCase()}` as keyof typeof currentQuestion;
+  const correctOptionText = currentQuestion ? String(currentQuestion[correctOptionKey] || '') : '';
+
   let context = `KONTEKS KUIS (Pertanyaan yang salah):
 
 ${quizContext}
@@ -99,7 +116,8 @@ PERTANYAAN FOKUS:
 Nomor: ${questionNum}
 Pertanyaan: ${wrongQuestionText}
 Jawaban mahasiswa (salah): ${studentAnswer}
-(Jawaban benar disimpan di sistem hanya untuk mendeteksi kapan mahasiswa menjawab benar di chat—JANGAN pernah sebut atau tulis jawaban benar dalam respons Anda.)`;
+Referensi jawaban benar (INTERNAL - hanya untuk menilai makna jawaban mahasiswa, JANGAN bocorkan sebelum mahasiswa menjawab benar):
+Huruf: ${correctAnswer}${correctOptionText ? ` | Isi: ${correctOptionText}` : ''}`;
 
   // Add extracted module text if available
   // If using embeddings, we'll find the most relevant sections
@@ -116,13 +134,15 @@ ${extractedModuleText.substring(0, 3000)}${extractedModuleText.length > 3000 ? '
   context += `
 
 INSTRUKSI PENTING:
-1. Mahasiswa menjawab salah pada Pertanyaan ${questionNum}. Bimbing mereka dengan petunjuk—JANGAN beri tahu jawaban benar (jangan tulis A, B, C, D, atau E sebagai jawaban).
-2. Gunakan materi modul untuk penjelasan konsep tanpa menyebut huruf jawaban.
-3. Jika mahasiswa mengirim pesan yang berisi jawaban yang benar (sistem mendeteksi otomatis), maka:
-   - Puji: "Bagus sekali! Jawabanmu benar!" atau serupa
-   - Tanyakan: "Apakah ada hal lain yang ingin kamu tanyakan?"
-   - Diskusi untuk pertanyaan ini dianggap selesai.
-4. Gunakan BAHASA INDONESIA. Bersikap hangat dan suportif.`;
+1. Mahasiswa menjawab salah pada Pertanyaan ${questionNum}. Bimbing mereka dengan petunjuk—JANGAN bocorkan jawaban benar sebelum mahasiswa menjawab dengan benar.
+2. Gunakan materi modul untuk penjelasan konsep secara sederhana dan tanpa simbol Markdown (tanpa **, *, ###, \`, _).
+3. Evaluasi jawaban mahasiswa secara semantik/konseptual: mahasiswa TIDAK harus menyebut abjad opsi atau menyalin isi opsi persis. Selama makna/konsep jawaban mahasiswa sudah benar dan sesuai dengan referensi jawaban benar, anggap BENAR.
+4. Ketika mahasiswa sudah memberikan jawaban yang benar (baik huruf, teks opsi, maupun penjelasan konsep yang sesuai):
+   - Puji: "Bagus sekali! Jawabanmu benar!"
+   - Konfirmasi singkat pemahaman mereka.
+   - WAJIB sampaikan perintah: minta mahasiswa mengambil screenshot hasil akhir percakapan ini dan memberikannya kepada dosen yang berkaitan.
+   - Tanyakan apakah ada hal lain yang ingin ditanyakan.
+5. Gunakan BAHASA INDONESIA yang rapi, hangat, dan suportif.`;
 
   return context;
 }
@@ -142,96 +162,190 @@ function getModelName(): string {
   return 'gemini-2.0-flash-lite';
 }
 
+function sanitizeAIOutput(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/^\s{0,3}#{1,6}\s*/gm, '')        // Remove markdown headings (###)
+    .replace(/^\s*[\*\•]\s+/gm, '- ')          // Normalize asterisk bullets to clean dashes
+    .replace(/\*\*([^*]+)\*\*/g, '$1')         // Remove **bold** markers
+    .replace(/__([^_]+)__/g, '$1')             // Remove __bold__ markers
+    .replace(/\*([^*\n]+)\*/g, '$1')           // Remove *italic* markers
+    .replace(/`([^`]+)`/g, '$1')               // Remove inline `code` backticks
+    .replace(/\*{2,}/g, '')                    // Remove any stray **
+    .replace(/\n{3,}/g, '\n\n')                // Collapse excessive blank lines
+    .trim();
+}
+
+async function generateDeepSeekResponse(
+  context: string,
+  turnInstruction: string,
+  conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
+): Promise<string> {
+  const apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!apiKey) {
+    throw new Error('DEEPSEEK_API_KEY is not configured');
+  }
+
+  const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
+  const baseUrl = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/$/, '');
+
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    {
+      role: 'system',
+      content: `${AI_TUTOR_SYSTEM_PROMPT}\n\n${context}\n\n${turnInstruction}`
+    },
+    ...conversationHistory.map((msg) => ({
+      role: msg.role,
+      content: msg.content
+    }))
+  ];
+
+  if (conversationHistory.length === 0) {
+    messages.push({
+      role: 'user',
+      content: 'Mulai sesi diskusi untuk pertanyaan yang salah tersebut sesuai instruksi.'
+    });
+  }
+
+  const response = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: 0.4
+    })
+  });
+
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => '');
+    throw new Error(`DeepSeek API error (${response.status}): ${errorBody || response.statusText}`);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const text = data.choices?.[0]?.message?.content;
+
+  if (!text || text.trim().length === 0) {
+    throw new Error('DeepSeek returned an empty response');
+  }
+
+  return sanitizeAIOutput(text);
+}
+
 /**
- * Generate AI response for chatbot
+ * Generate AI response for chatbot (Gemini primary, DeepSeek fallback)
  */
 export async function generateAIResponse(
   context: string,
   conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
 ): Promise<string> {
   try {
-    // Check if API key is set
-    if (!process.env.GEMINI_API_KEY) {
-      throw new Error('GEMINI_API_KEY is not configured. Please set it in your environment variables.');
-    }
-
-    // Get model name
-    const modelName = getModelName();
-    console.log(`Using Gemini model: ${modelName}`);
-    
     // Build the full prompt with system instructions and context
     const conversationHistoryText = conversationHistory.length > 0
       ? conversationHistory.map(msg => `${msg.role}: ${msg.content}`).join('\n')
       : '(No previous conversation)';
 
+    const turnInstruction = conversationHistory.length === 0
+      ? `INSTRUKSI PESAN PERTAMA (WAJIB):
+Sapa mahasiswa dengan ramah, lalu TAMPILKAN KEMBALI (recall) secara rapi:
+- Nomor dan teks lengkap pertanyaan
+- Semua opsi jawaban (A, B, C, D, dan E jika ada), satu opsi per baris
+- Jawaban mahasiswa sebelumnya (tanpa membocorkan jawaban benar)
+- Berikan petunjuk awal dan ajak mahasiswa menjawab dengan bahasa sendiri atau memilih opsi.
+Jangan gunakan simbol Markdown seperti **, *, ###, atau backtick.`
+      : `INSTRUKSI LANJUTAN:
+Evaluasi jawaban terbaru mahasiswa berdasarkan MAKNA/KONSEP (tidak harus abjad atau kalimat persis).
+Jika jawaban/penjelasan mahasiswa sudah benar: puji dengan hangat, konfirmasi pemahamannya, lalu WAJIB perintahkan mahasiswa untuk mengambil screenshot hasil akhir percakapan ini dan memberikannya kepada dosen yang berkaitan.
+Jangan gunakan simbol Markdown seperti **, *, ###, atau backtick.`;
+
     const fullPrompt = `${AI_TUTOR_SYSTEM_PROMPT}
 
 ${context}
 
+${turnInstruction}
+
 Previous conversation:
 ${conversationHistoryText}
 
-Now respond as the AI tutor:`;
-
-    console.log('Sending request to Gemini API...');
-    console.log('Prompt length:', fullPrompt.length);
-    console.log('Context length:', context.length);
-    console.log('Conversation history length:', conversationHistory.length);
-
-    // Try multiple models if the first one fails
-    const modelsToTry = [
-      modelName,                          // User specified or default
-      'gemini-2.0-flash-lite',           // Primary: Lightweight, highest rate limits, fastest ⭐
-      'gemini-2.5-flash',                // Secondary: Stable, best price-performance, high rate limits
-      'gemini-3-flash-preview',          // Tertiary: Latest preview - may have higher rate limits
-      'gemini-2.5-pro',                  // Fallback: Stable, more powerful (lower rate limits)
-      'gemini-3-pro-preview',            // Fallback: Most powerful preview (lower rate limits)
-      'gemini-2.0-flash',                // Fallback: Deprecated but still works
-      'gemini-pro',                      // Legacy fallback
-    ];
+Now respond as the AI tutor (plain text only, no Markdown symbols):`;
 
     let lastError: any = null;
-    for (const tryModelName of modelsToTry) {
+
+    // 1. Try Gemini models first (when GEMINI_API_KEY is configured)
+    if (genAI && process.env.GEMINI_API_KEY) {
+      const modelName = getModelName();
+      console.log(`Using Gemini model: ${modelName}`);
+      console.log('Sending request to Gemini API...');
+
+      const modelsToTry = [
+        modelName,                          // User specified or default
+        'gemini-2.0-flash-lite',           // Primary: Lightweight, highest rate limits, fastest ⭐
+        'gemini-2.5-flash',                // Secondary: Stable, best price-performance, high rate limits
+        'gemini-3-flash-preview',          // Tertiary: Latest preview - may have higher rate limits
+        'gemini-2.5-pro',                  // Fallback: Stable, more powerful (lower rate limits)
+        'gemini-3-pro-preview',            // Fallback: Most powerful preview (lower rate limits)
+        'gemini-2.0-flash',                // Fallback: Deprecated but still works
+        'gemini-pro',                      // Legacy fallback
+      ];
+
+      for (const tryModelName of modelsToTry) {
+        try {
+          console.log(`Attempting to use model: ${tryModelName}`);
+          const response = await genAI.models.generateContent({
+            model: tryModelName,
+            contents: fullPrompt
+          });
+
+          let text: string;
+          if (typeof response.text === 'string') {
+            text = response.text;
+          } else if (response.candidates && response.candidates[0]?.content?.parts?.[0]?.text) {
+            text = response.candidates[0].content.parts[0].text;
+          } else {
+            throw new Error('Unexpected response format from Gemini API');
+          }
+
+          if (!text || text.trim().length === 0) {
+            throw new Error('AI returned an empty response');
+          }
+
+          console.log(`✓ Successfully used model: ${tryModelName}`);
+          const cleanedText = sanitizeAIOutput(text);
+          console.log('AI response received, length:', cleanedText.length);
+          return cleanedText;
+        } catch (error: any) {
+          console.log(`✗ Model ${tryModelName} failed: ${error.message}`);
+          lastError = error;
+          continue;
+        }
+      }
+    } else {
+      console.warn('GEMINI_API_KEY not configured, trying DeepSeek fallback...');
+    }
+
+    // 2. Fallback to DeepSeek API when Gemini quota/tokens are exhausted or unavailable
+    if (process.env.DEEPSEEK_API_KEY) {
       try {
-        console.log(`Attempting to use model: ${tryModelName}`);
-        
-        // Use the new SDK method: ai.models.generateContent()
-        const response = await genAI.models.generateContent({
-          model: tryModelName,
-          contents: fullPrompt
-        });
-        
-        // Extract text from response
-        let text: string;
-        if (typeof response.text === 'string') {
-          text = response.text;
-        } else if (response.candidates && response.candidates[0]?.content?.parts?.[0]?.text) {
-          text = response.candidates[0].content.parts[0].text;
-        } else {
-          throw new Error('Unexpected response format from Gemini API');
-        }
-
-        if (!text || text.trim().length === 0) {
-          throw new Error('AI returned an empty response');
-        }
-
-        console.log(`✓ Successfully used model: ${tryModelName}`);
-        console.log('AI response received, length:', text.length);
-        return text;
-      } catch (error: any) {
-        console.log(`✗ Model ${tryModelName} failed: ${error.message}`);
-        lastError = error;
-        // Continue to next model
-        continue;
+        console.log('Falling back to DeepSeek API...');
+        const deepSeekText = await generateDeepSeekResponse(context, turnInstruction, conversationHistory);
+        console.log('✓ Successfully used DeepSeek fallback');
+        return deepSeekText;
+      } catch (deepSeekError: any) {
+        console.error('✗ DeepSeek fallback failed:', deepSeekError.message);
+        throw new Error(
+          `Gemini and DeepSeek both failed. Gemini error: ${lastError?.message || 'GEMINI_API_KEY not configured'}. ` +
+          `DeepSeek error: ${deepSeekError.message || 'Unknown error'}`
+        );
       }
     }
 
-    // If all models failed, throw error with helpful message
     throw new Error(
-      `All Gemini models failed. Last error: ${lastError?.message || 'Unknown error'}. ` +
-      `Tried models: ${modelsToTry.join(', ')}. ` +
-      `Please check your API key or set GEMINI_MODEL environment variable to a specific model name. ` +
-      `You can check available models at: https://ai.google.dev/models`
+      `All Gemini models failed and DEEPSEEK_API_KEY is not configured. Last error: ${lastError?.message || 'Unknown error'}.`
     );
   } catch (error: any) {
     console.error('Error generating AI response:', error);
