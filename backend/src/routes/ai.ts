@@ -195,7 +195,7 @@ router.post(
         throw msgError;
       }
 
-      res.status(201).json({
+      return res.status(201).json({
         message: 'Chat session started',
         session,
         messages: [aiMessage]
@@ -210,7 +210,7 @@ router.post(
         });
       }
 
-      res.status(500).json({
+      return res.status(500).json({
         error: 'Failed to start chat session',
         message: error.message || 'An unexpected error occurred',
         details: process.env.NODE_ENV === 'development' ? error.stack : undefined
@@ -418,7 +418,7 @@ Gunakan teks biasa yang rapi dalam BAHASA INDONESIA tanpa simbol Markdown (tanpa
         .update({ last_message_at: new Date().toISOString() })
         .eq('id', sessionId);
 
-      res.json({
+      return res.json({
         message: 'Message sent successfully',
         userMessage,
         aiMessage
@@ -433,7 +433,7 @@ Gunakan teks biasa yang rapi dalam BAHASA INDONESIA tanpa simbol Markdown (tanpa
         });
       }
 
-      res.status(500).json({
+      return res.status(500).json({
         error: 'Failed to send message',
         message: error.message || 'An unexpected error occurred',
         details: process.env.NODE_ENV === 'development' ? error.stack : undefined
@@ -480,12 +480,12 @@ router.get(
         throw msgError;
       }
 
-      res.json({
+      return res.json({
         session,
         messages: messages || []
       });
     } catch (error: any) {
-      res.status(500).json({
+      return res.status(500).json({
         error: 'Failed to fetch chat session',
         message: error.message
       });

@@ -51,7 +51,64 @@ export async function GET(request: NextRequest) {
       throw error;
     }
 
-    return createSuccessResponse(submissions || []);
+    const enrichedSubmissions = submissions || [];
+    const submissionIds = enrichedSubmissions.map((s: any) => s.id).filter(Boolean);
+
+    if (submissionIds.length > 0) {
+      try {
+        const [{ data: aiSessions }, { data: answerRows }] = await Promise.all([
+          supabase
+            .from('ai_chat_sessions')
+            .select('submission_id, question_id')
+            .in('submission_id', submissionIds),
+          supabase
+            .from('quiz_answers')
+            .select('submission_id, is_correct')
+            .in('submission_id', submissionIds)
+        ]);
+
+        const aiCountBySubmission = new Map<string, Set<string>>();
+        (aiSessions || []).forEach((row: any) => {
+          if (!aiCountBySubmission.has(row.submission_id)) {
+            aiCountBySubmission.set(row.submission_id, new Set());
+          }
+          if (row.question_id) {
+            aiCountBySubmission.get(row.submission_id)!.add(row.question_id);
+          }
+        });
+
+        const answerStatsBySubmission = new Map<string, { correct: number; incorrect: number; total: number }>();
+        (answerRows || []).forEach((row: any) => {
+          const current = answerStatsBySubmission.get(row.submission_id) || {
+            correct: 0,
+            incorrect: 0,
+            total: 0
+          };
+          current.total += 1;
+          if (row.is_correct) current.correct += 1;
+          else current.incorrect += 1;
+          answerStatsBySubmission.set(row.submission_id, current);
+        });
+
+        const merged = enrichedSubmissions.map((s: any) => {
+          const aiSet = aiCountBySubmission.get(s.id);
+          const stats = answerStatsBySubmission.get(s.id);
+          return {
+            ...s,
+            ai_chat_count: aiSet ? aiSet.size : 0,
+            correct_count: stats ? stats.correct : 0,
+            incorrect_count: stats ? stats.incorrect : 0,
+            total_questions: stats ? stats.total : 0
+          };
+        });
+
+        return createSuccessResponse(merged);
+      } catch (enrichError) {
+        console.warn('Could not enrich submissions with AI/answer stats:', enrichError);
+      }
+    }
+
+    return createSuccessResponse(enrichedSubmissions);
   } catch (error: any) {
     if (error.message?.includes('authorization')) {
       return createErrorResponse('Missing or invalid authorization header', 401);

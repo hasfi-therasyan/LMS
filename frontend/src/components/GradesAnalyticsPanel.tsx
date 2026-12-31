@@ -1,0 +1,975 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  LineChart,
+  Line,
+  AreaChart,
+  Area,
+  PieChart,
+  Pie,
+  ScatterChart,
+  Scatter,
+  ZAxis,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  Cell
+} from 'recharts';
+
+export interface StudentGradeRecord {
+  id: string;
+  name: string;
+  email: string;
+  quizSubmissions: any[];
+  assignments: any[];
+  quizScores: Array<{
+    score: number;
+    quizTitle: string;
+    date: string;
+    dateValue: number;
+    durationMinutes: number | null;
+  }>;
+  assignmentScores: Array<{
+    score: number;
+    assignmentName: string;
+    date: string;
+    dateValue: number;
+  }>;
+  allScores: Array<{
+    score: number;
+    date: string;
+    dateValue: number;
+    quizTitle?: string;
+    assignmentName?: string;
+  }>;
+  averageScore: number;
+  totalQuizzes: number;
+  totalAssignments: number;
+}
+
+interface EnrichedStudent extends StudentGradeRecord {
+  rank: number;
+  quizAvg: number;
+  assignmentAvg: number;
+  aiChatCount: number;
+  incorrectCount: number;
+  totalQuestions: number;
+  avgDurationMinutes: number | null;
+  minDurationMinutes: number | null;
+  violationCount: number;
+  fastSuspiciousCount: number;
+  needsReviewCount: number;
+  aiStatus: 'done' | 'pending' | 'perfect' | 'none';
+  riskLevel: 'high' | 'medium' | 'normal';
+  riskReasons: string[];
+  gradeLetter: string;
+}
+
+type GradesTab = 'overview' | 'ranking' | 'behavior' | 'students';
+type TrendChartMode = 'line' | 'area' | 'bar';
+type FilterMode = 'all' | 'risk' | 'ai_done' | 'ai_pending' | 'top';
+type SortMode = 'rank' | 'lowest' | 'name' | 'quizzes' | 'fastest';
+
+const FAST_SUBMISSION_THRESHOLD_MIN = 2; // < 2 minutes for high score is flagged as suspiciously fast
+const PASSING_SCORE = 70;
+
+const DIST_COLORS = ['#ef4444', '#f59e0b', '#3b82f6', '#10b981'];
+const PIE_COLORS = ['#10b981', '#f59e0b', '#6366f1', '#94a3b8'];
+
+function getGradeLetter(score: number): string {
+  if (score >= 85) return 'A';
+  if (score >= 70) return 'B';
+  if (score >= 55) return 'C';
+  if (score >= 40) return 'D';
+  return 'E';
+}
+
+function getScoreBadgeClass(score: number): string {
+  if (score >= 85) return 'bg-emerald-100 text-emerald-700';
+  if (score >= 70) return 'bg-blue-100 text-blue-700';
+  if (score >= 50) return 'bg-amber-100 text-amber-700';
+  return 'bg-red-100 text-red-700';
+}
+
+function getDurationMinutes(submission: any): number | null {
+  if (!submission?.started_at || !submission?.submitted_at) return null;
+  const diffMs = new Date(submission.submitted_at).getTime() - new Date(submission.started_at).getTime();
+  if (!Number.isFinite(diffMs) || diffMs < 0) return null;
+  return Math.max(0, Math.round((diffMs / 60000) * 10) / 10);
+}
+
+export default function GradesAnalyticsPanel({
+  studentGrades,
+  onSelectStudent
+}: {
+  studentGrades: StudentGradeRecord[];
+  onSelectStudent: (student: { id: string; name: string; email: string }) => void;
+}) {
+  const [activeTab, setActiveTab] = useState<GradesTab>('overview');
+  const [trendMode, setTrendMode] = useState<TrendChartMode>('area');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [sortMode, setSortMode] = useState<SortMode>('rank');
+
+  const enrichedStudents = useMemo<EnrichedStudent[]>(() => {
+    const mapped = studentGrades.map((s) => {
+      const quizAvg =
+        s.quizScores.length > 0
+          ? Math.round(s.quizScores.reduce((acc, q) => acc + q.score, 0) / s.quizScores.length)
+          : 0;
+      const assignmentAvg =
+        s.assignmentScores.length > 0
+          ? Math.round(s.assignmentScores.reduce((acc, a) => acc + a.score, 0) / s.assignmentScores.length)
+          : 0;
+
+      const aiChatCount = s.quizSubmissions.reduce((acc, sub) => acc + (Number(sub.ai_chat_count) || 0), 0);
+      const incorrectCount = s.quizSubmissions.reduce((acc, sub) => {
+        if (typeof sub.incorrect_count === 'number') return acc + sub.incorrect_count;
+        return acc + (sub.score < sub.total_points ? 1 : 0);
+      }, 0);
+      const totalQuestions = s.quizSubmissions.reduce((acc, sub) => acc + (Number(sub.total_questions) || 0), 0);
+      const violationCount = s.quizSubmissions.reduce(
+        (acc, sub) => acc + (Number(sub.tab_violations ?? sub.violation_count) || 0),
+        0
+      );
+
+      const durations = s.quizSubmissions
+        .map(getDurationMinutes)
+        .filter((d): d is number => d !== null);
+      const avgDurationMinutes =
+        durations.length > 0
+          ? Math.round((durations.reduce((a, b) => a + b, 0) / durations.length) * 10) / 10
+          : null;
+      const minDurationMinutes = durations.length > 0 ? Math.min(...durations) : null;
+
+      let fastSuspiciousCount = 0;
+      s.quizSubmissions.forEach((sub) => {
+        const dur = getDurationMinutes(sub);
+        const pct = sub.total_points > 0 ? (sub.score / sub.total_points) * 100 : 0;
+        if (dur !== null && dur < FAST_SUBMISSION_THRESHOLD_MIN && pct >= 70) {
+          fastSuspiciousCount += 1;
+        }
+      });
+
+      const needsReviewCount = Math.max(0, incorrectCount - aiChatCount);
+
+      let aiStatus: EnrichedStudent['aiStatus'] = 'none';
+      if (s.totalQuizzes === 0) {
+        aiStatus = 'none';
+      } else if (incorrectCount === 0) {
+        aiStatus = 'perfect';
+      } else if (aiChatCount > 0) {
+        aiStatus = 'done';
+      } else {
+        aiStatus = 'pending';
+      }
+
+      const riskReasons: string[] = [];
+      let riskLevel: EnrichedStudent['riskLevel'] = 'normal';
+
+      if (violationCount > 0) {
+        riskReasons.push(`Terdeteksi ${violationCount} pelanggaran tab/jendela`);
+        riskLevel = 'high';
+      }
+      if (fastSuspiciousCount > 0) {
+        riskReasons.push(`${fastSuspiciousCount} quiz selesai sangat cepat (< ${FAST_SUBMISSION_THRESHOLD_MIN} mnt) dengan nilai tinggi`);
+        riskLevel = 'high';
+      }
+      if (s.totalQuizzes > 0 && s.averageScore < 50) {
+        riskReasons.push(`Rata-rata nilai sangat rendah (${s.averageScore}%)`);
+        if (riskLevel !== 'high') riskLevel = 'medium';
+      } else if (s.totalQuizzes > 0 && s.averageScore < PASSING_SCORE) {
+        riskReasons.push(`Di bawah KKM (${s.averageScore}% < ${PASSING_SCORE}%)`);
+        if (riskLevel === 'normal') riskLevel = 'medium';
+      }
+      if (aiStatus === 'pending') {
+        riskReasons.push(`Belum berdiskusi dengan AI (${incorrectCount} soal salah)`);
+        if (riskLevel === 'normal') riskLevel = 'medium';
+      }
+
+      return {
+        ...s,
+        rank: 0,
+        quizAvg,
+        assignmentAvg,
+        aiChatCount,
+        incorrectCount,
+        totalQuestions,
+        avgDurationMinutes,
+        minDurationMinutes,
+        violationCount,
+        fastSuspiciousCount,
+        needsReviewCount,
+        aiStatus,
+        riskLevel,
+        riskReasons,
+        gradeLetter: getGradeLetter(s.averageScore)
+      };
+    });
+
+    // Assign ranking (averageScore desc, then totalQuizzes desc, then aiChatCount desc)
+    const sortedForRank = [...mapped].sort((a, b) => {
+      if (b.averageScore !== a.averageScore) return b.averageScore - a.averageScore;
+      if (b.totalQuizzes !== a.totalQuizzes) return b.totalQuizzes - a.totalQuizzes;
+      return b.aiChatCount - a.aiChatCount;
+    });
+
+    const rankMap = new Map<string, number>();
+    sortedForRank.forEach((student, idx) => {
+      rankMap.set(student.id, idx + 1);
+    });
+
+    return mapped
+      .map((s) => ({ ...s, rank: rankMap.get(s.id) || 0 }))
+      .sort((a, b) => a.rank - b.rank);
+  }, [studentGrades]);
+
+  // Overall metrics
+  const metrics = useMemo(() => {
+    const totalStudents = enrichedStudents.length;
+    const activeStudents = enrichedStudents.filter((s) => s.totalQuizzes > 0 || s.totalAssignments > 0);
+    const avgClassScore =
+      totalStudents > 0
+        ? Math.round(enrichedStudents.reduce((acc, s) => acc + s.averageScore, 0) / totalStudents)
+        : 0;
+    const passingCount = enrichedStudents.filter((s) => s.averageScore >= PASSING_SCORE).length;
+    const passRate = totalStudents > 0 ? Math.round((passingCount / totalStudents) * 100) : 0;
+    const aiDiscussedCount = enrichedStudents.filter((s) => s.aiStatus === 'done').length;
+    const aiPendingCount = enrichedStudents.filter((s) => s.aiStatus === 'pending').length;
+    const flaggedCount = enrichedStudents.filter((s) => s.riskLevel === 'high').length;
+    const attentionCount = enrichedStudents.filter((s) => s.riskLevel !== 'normal').length;
+
+    const allQuizSubs = enrichedStudents.flatMap((s) => s.quizSubmissions || []);
+    const durations = allQuizSubs.map(getDurationMinutes).filter((d): d is number => d !== null);
+    const avgDuration =
+      durations.length > 0
+        ? Math.round((durations.reduce((a, b) => a + b, 0) / durations.length) * 10) / 10
+        : null;
+    const minDuration = durations.length > 0 ? Math.min(...durations) : null;
+    const maxDuration = durations.length > 0 ? Math.max(...durations) : null;
+
+    return {
+      totalStudents,
+      activeCount: activeStudents.length,
+      avgClassScore,
+      passingCount,
+      passRate,
+      aiDiscussedCount,
+      aiPendingCount,
+      flaggedCount,
+      attentionCount,
+      totalSubmissions: allQuizSubs.length,
+      avgDuration,
+      minDuration,
+      maxDuration
+    };
+  }, [enrichedStudents]);
+
+  // Chart datasets
+  const scoreDistributionData = useMemo(() => {
+    const buckets = [
+      { range: '0-49 (D/E)', count: 0 },
+      { range: '50-69 (C)', count: 0 },
+      { range: '70-84 (B)', count: 0 },
+      { range: '85-100 (A)', count: 0 }
+    ];
+    enrichedStudents.forEach((s) => {
+      if (s.averageScore < 50) buckets[0].count += 1;
+      else if (s.averageScore < 70) buckets[1].count += 1;
+      else if (s.averageScore < 85) buckets[2].count += 1;
+      else buckets[3].count += 1;
+    });
+    return buckets;
+  }, [enrichedStudents]);
+
+  const classTrendData = useMemo(() => {
+    const byDate = new Map<string, { label: string; ts: number; sum: number; count: number }>();
+    enrichedStudents.forEach((s) => {
+      s.allScores.forEach((entry) => {
+        const key = entry.date;
+        const existing = byDate.get(key) || { label: key, ts: entry.dateValue, sum: 0, count: 0 };
+        existing.sum += entry.score;
+        existing.count += 1;
+        byDate.set(key, existing);
+      });
+    });
+    return Array.from(byDate.values())
+      .sort((a, b) => a.ts - b.ts)
+      .map((item) => ({
+        date: item.label,
+        average: Math.round(item.sum / item.count),
+        submissions: item.count
+      }));
+  }, [enrichedStudents]);
+
+  const topStudentsChartData = useMemo(() => {
+    return enrichedStudents.slice(0, 10).map((s) => ({
+      name: s.name.length > 14 ? `${s.name.slice(0, 14)}…` : s.name,
+      Quiz: s.quizAvg,
+      Tugas: s.assignmentAvg,
+      'Rata-rata': s.averageScore
+    }));
+  }, [enrichedStudents]);
+
+  const aiStatusPieData = useMemo(() => {
+    const counts = {
+      done: 0,
+      pending: 0,
+      perfect: 0,
+      none: 0
+    };
+    enrichedStudents.forEach((s) => {
+      counts[s.aiStatus] += 1;
+    });
+    return [
+      { name: 'Sudah Diskusi AI', value: counts.done },
+      { name: 'Belum Diskusi AI', value: counts.pending },
+      { name: 'Sempurna (Tanpa Salah)', value: counts.perfect },
+      { name: 'Belum Ikut Quiz', value: counts.none }
+    ].filter((d) => d.value > 0);
+  }, [enrichedStudents]);
+
+  const scatterData = useMemo(() => {
+    const normal: Array<{ duration: number; score: number; student: string; quiz: string }> = [];
+    const flagged: Array<{ duration: number; score: number; student: string; quiz: string }> = [];
+
+    enrichedStudents.forEach((s) => {
+      s.quizSubmissions.forEach((sub) => {
+        const dur = getDurationMinutes(sub);
+        if (dur === null) return;
+        const score = sub.total_points > 0 ? Math.round((sub.score / sub.total_points) * 100) : 0;
+        const point = {
+          duration: dur,
+          score,
+          student: s.name,
+          quiz: sub.quizzes?.title || 'Quiz'
+        };
+        if (dur < FAST_SUBMISSION_THRESHOLD_MIN && score >= 70) {
+          flagged.push(point);
+        } else {
+          normal.push(point);
+        }
+      });
+    });
+
+    return { normal, flagged };
+  }, [enrichedStudents]);
+
+  const filteredStudents = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    const list = enrichedStudents.filter((s) => {
+      if (q && !s.name.toLowerCase().includes(q) && !s.email.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (filterMode === 'risk') return s.riskLevel !== 'normal';
+      if (filterMode === 'ai_done') return s.aiStatus === 'done';
+      if (filterMode === 'ai_pending') return s.aiStatus === 'pending';
+      if (filterMode === 'top') return s.rank <= 5;
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortMode === 'lowest') return a.averageScore - b.averageScore;
+      if (sortMode === 'name') return a.name.localeCompare(b.name);
+      if (sortMode === 'quizzes') return b.totalQuizzes - a.totalQuizzes;
+      if (sortMode === 'fastest') {
+        if (a.avgDurationMinutes === null && b.avgDurationMinutes === null) return 0;
+        if (a.avgDurationMinutes === null) return 1;
+        if (b.avgDurationMinutes === null) return -1;
+        return a.avgDurationMinutes - b.avgDurationMinutes;
+      }
+      return a.rank - b.rank;
+    });
+  }, [enrichedStudents, searchQuery, filterMode, sortMode]);
+
+  const handleExportCSV = () => {
+    const headers = [
+      'Peringkat',
+      'Nama',
+      'Email',
+      'Rata-rata (%)',
+      'Grade',
+      'Total Quiz',
+      'Rata-rata Quiz (%)',
+      'Total Tugas',
+      'Rata-rata Tugas (%)',
+      'Status Diskusi AI',
+      'Jumlah Sesi AI',
+      'Rata-rata Durasi (menit)',
+      'Status Risiko',
+      'Catatan Peringatan'
+    ];
+
+    const rows = enrichedStudents.map((s) => [
+      s.rank,
+      s.name,
+      s.email,
+      s.averageScore,
+      s.gradeLetter,
+      s.totalQuizzes,
+      s.quizAvg,
+      s.totalAssignments,
+      s.assignmentAvg,
+      s.aiStatus === 'done'
+        ? 'Sudah Diskusi AI'
+        : s.aiStatus === 'pending'
+          ? 'Belum Diskusi AI'
+          : s.aiStatus === 'perfect'
+            ? 'Sempurna'
+            : 'Belum Ikut Quiz',
+      s.aiChatCount,
+      s.avgDurationMinutes ?? '-',
+      s.riskLevel === 'high' ? 'Tinggi' : s.riskLevel === 'medium' ? 'Perlu Perhatian' : 'Normal',
+      s.riskReasons.join('; ') || '-'
+    ]);
+
+    const csv = [headers, ...rows]
+      .map((row) =>
+        row
+          .map((cell) => {
+            const val = String(cell ?? '');
+            return val.includes(',') || val.includes('"') || val.includes('\n')
+              ? `"${val.replace(/"/g, '""')}"`
+              : val;
+          })
+          .join(',')
+      )
+      .join('\n');
+
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Laporan_Grades_Analytics_${new Date().toISOString().split('T')[0]}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Navigation Bar */}
+      <div className="card p-4 sm:p-5">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="flex flex-wrap gap-2">
+            {[
+              { id: 'overview', label: 'Ringkasan & Grafik' },
+              { id: 'ranking', label: `Peringkat (${metrics.totalStudents})` },
+              {
+                id: 'behavior',
+                label: `Analisis Perilaku & Peringatan${metrics.attentionCount > 0 ? ` (${metrics.attentionCount})` : ''}`
+              },
+              { id: 'students', label: 'Daftar Mahasiswa' }
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id as GradesTab)}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                  activeTab === tab.id
+                    ? 'bg-primary-600 text-white shadow-sm'
+                    : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            onClick={handleExportCSV}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 transition-colors"
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+            Export CSV
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Summary Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+        <div className="card p-4">
+          <p className="text-xs text-gray-500">Total Mahasiswa</p>
+          <p className="text-2xl font-bold text-gray-900 mt-1">{metrics.totalStudents}</p>
+          <p className="text-xs text-gray-500 mt-1">{metrics.activeCount} aktif</p>
+        </div>
+        <div className="card p-4">
+          <p className="text-xs text-gray-500">Rata-rata Kelas</p>
+          <p className="text-2xl font-bold text-primary-600 mt-1">{metrics.avgClassScore}%</p>
+          <p className="text-xs text-gray-500 mt-1">Grade {getGradeLetter(metrics.avgClassScore)}</p>
+        </div>
+        <div className="card p-4">
+          <p className="text-xs text-gray-500">Tingkat Kelulusan</p>
+          <p className="text-2xl font-bold text-emerald-600 mt-1">{metrics.passRate}%</p>
+          <p className="text-xs text-gray-500 mt-1">{metrics.passingCount} ≥ {PASSING_SCORE}%</p>
+        </div>
+        <div className="card p-4">
+          <p className="text-xs text-gray-500">Diskusi AI</p>
+          <p className="text-2xl font-bold text-indigo-600 mt-1">{metrics.aiDiscussedCount}</p>
+          <p className="text-xs text-amber-600 mt-1">{metrics.aiPendingCount} belum diskusi</p>
+        </div>
+        <div className="card p-4">
+          <p className="text-xs text-gray-500">Rata-rata Durasi</p>
+          <p className="text-2xl font-bold text-blue-600 mt-1">
+            {metrics.avgDuration !== null ? `${metrics.avgDuration}m` : '—'}
+          </p>
+          <p className="text-xs text-gray-500 mt-1">
+            {metrics.minDuration !== null ? `Tercepat ${metrics.minDuration}m` : 'Belum ada data'}
+          </p>
+        </div>
+        <div className="card p-4 border-l-4 border-red-400">
+          <p className="text-xs text-gray-500">Peringatan / Risiko</p>
+          <p className="text-2xl font-bold text-red-600 mt-1">{metrics.flaggedCount}</p>
+          <p className="text-xs text-gray-500 mt-1">{metrics.attentionCount} perlu perhatian</p>
+        </div>
+      </div>
+
+      {/* TAB 1: Overview & Charts */}
+      {activeTab === 'overview' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Trend Chart with mode switcher */}
+            <div className="card p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">Tren Rata-rata Nilai Kelas</h3>
+                  <p className="text-xs text-gray-500">Perkembangan skor berdasarkan tanggal pengerjaan</p>
+                </div>
+                <div className="flex bg-gray-100 rounded-lg p-1 text-xs">
+                  {(['line', 'area', 'bar'] as TrendChartMode[]).map((mode) => (
+                    <button
+                      key={mode}
+                      onClick={() => setTrendMode(mode)}
+                      className={`px-2.5 py-1 rounded-md font-medium capitalize transition-colors ${
+                        trendMode === mode ? 'bg-white text-primary-600 shadow-sm' : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      {mode}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {classTrendData.length > 0 ? (
+                <ResponsiveContainer width="100%" height={260}>
+                  {trendMode === 'line' ? (
+                    <LineChart data={classTrendData}>
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="date" fontSize={12} />
+                      <YAxis domain={[0, 100]} fontSize={12} />
+                      <Tooltip formatter={(value: any) => [`${value}%`, 'Rata-rata']} />
+                      <Legend />
+                      <Line type="monotone" dataKey="average" name="Rata-rata (%)" stroke="#2563eb" strokeWidth={2.5} dot={{ r: 4 }} />
+                    </LineChart>
+                  ) : trendMode === 'area' ? (
+                    <AreaChart data={classTrendData}>
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="date" fontSize={12} />
+                      <YAxis domain={[0, 100]} fontSize={12} />
+                      <Tooltip formatter={(value: any) => [`${value}%`, 'Rata-rata']} />
+                      <Legend />
+                      <Area type="monotone" dataKey="average" name="Rata-rata (%)" stroke="#2563eb" fill="#bfdbfe" strokeWidth={2} />
+                    </AreaChart>
+                  ) : (
+                    <BarChart data={classTrendData}>
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="date" fontSize={12} />
+                      <YAxis domain={[0, 100]} fontSize={12} />
+                      <Tooltip formatter={(value: any) => [`${value}%`, 'Rata-rata']} />
+                      <Legend />
+                      <Bar dataKey="average" name="Rata-rata (%)" fill="#2563eb" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  )}
+                </ResponsiveContainer>
+              ) : (
+                <div className="h-[260px] flex items-center justify-center text-sm text-gray-400">
+                  Belum ada data tren nilai.
+                </div>
+              )}
+            </div>
+
+            {/* Score Distribution Bar Chart */}
+            <div className="card p-5">
+              <h3 className="text-base font-bold text-gray-900">Distribusi Nilai Mahasiswa</h3>
+              <p className="text-xs text-gray-500 mb-4">Jumlah mahasiswa per rentang nilai akhir</p>
+              <ResponsiveContainer width="100%" height={260}>
+                <BarChart data={scoreDistributionData}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="range" fontSize={12} />
+                  <YAxis allowDecimals={false} fontSize={12} />
+                  <Tooltip formatter={(value: any) => [`${value} mahasiswa`, 'Jumlah']} />
+                  <Bar dataKey="count" name="Jumlah Mahasiswa" radius={[6, 6, 0, 0]}>
+                    {scoreDistributionData.map((_, index) => (
+                      <Cell key={index} fill={DIST_COLORS[index % DIST_COLORS.length]} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Top 10 Comparison */}
+            <div className="card p-5">
+              <h3 className="text-base font-bold text-gray-900">Perbandingan Top 10 Mahasiswa</h3>
+              <p className="text-xs text-gray-500 mb-4">Perbandingan skor rata-rata Quiz vs Tugas</p>
+              {topStudentsChartData.length > 0 ? (
+                <ResponsiveContainer width="100%" height={280}>
+                  <BarChart data={topStudentsChartData}>
+                    <CartesianGrid strokeDasharray="3 3" />
+                    <XAxis dataKey="name" fontSize={11} angle={-20} textAnchor="end" height={55} />
+                    <YAxis domain={[0, 100]} fontSize={12} />
+                    <Tooltip formatter={(value: any) => `${value}%`} />
+                    <Legend />
+                    <Bar dataKey="Quiz" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="Tugas" fill="#10b981" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : (
+                <div className="h-[280px] flex items-center justify-center text-sm text-gray-400">
+                  Belum ada data mahasiswa.
+                </div>
+              )}
+            </div>
+
+            {/* AI Discussion Pie Chart */}
+            <div className="card p-5">
+              <h3 className="text-base font-bold text-gray-900">Partisipasi Diskusi AI Tutor</h3>
+              <p className="text-xs text-gray-500 mb-4">Status tindak lanjut mahasiswa terhadap soal yang salah</p>
+              {aiStatusPieData.length > 0 ? (
+                <ResponsiveContainer width="100%" height={280}>
+                  <PieChart>
+                    <Pie
+                      data={aiStatusPieData}
+                      dataKey="value"
+                      nameKey="name"
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={58}
+                      outerRadius={92}
+                      paddingAngle={3}
+                      label={(entry: any) => `${entry.name}: ${entry.value}`}
+                    >
+                      {aiStatusPieData.map((_, idx) => (
+                        <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip formatter={(value: any) => [`${value} mahasiswa`, 'Jumlah']} />
+                    <Legend />
+                  </PieChart>
+                </ResponsiveContainer>
+              ) : (
+                <div className="h-[280px] flex items-center justify-center text-sm text-gray-400">
+                  Belum ada data partisipasi AI.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Scatter Chart: Duration vs Score anomaly check */}
+          {(scatterData.normal.length > 0 || scatterData.flagged.length > 0) && (
+            <div className="card p-5">
+              <div className="mb-4">
+                <h3 className="text-base font-bold text-gray-900">Analisis Durasi vs Skor Quiz (Deteksi Anomali)</h3>
+                <p className="text-xs text-gray-500">
+                  Titik merah menandakan quiz selesai sangat cepat (&lt; {FAST_SUBMISSION_THRESHOLD_MIN} menit) namun skor ≥ 70% — perlu ditinjau dosen.
+                </p>
+              </div>
+              <ResponsiveContainer width="100%" height={270}>
+                <ScatterChart>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis type="number" dataKey="duration" name="Durasi" unit=" mnt" fontSize={12} />
+                  <YAxis type="number" dataKey="score" name="Skor" unit="%" domain={[0, 100]} fontSize={12} />
+                  <ZAxis range={[60, 100]} />
+                  <Tooltip
+                    cursor={{ strokeDasharray: '3 3' }}
+                    formatter={(val: any, name: any) => (name === 'Durasi' ? `${val} menit` : `${val}%`)}
+                    labelFormatter={() => ''}
+                  />
+                  <Legend />
+                  <Scatter name="Normal" data={scatterData.normal} fill="#3b82f6" />
+                  <Scatter name="Terlalu Cepat (Periksa)" data={scatterData.flagged} fill="#ef4444" />
+                </ScatterChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: Leaderboard / Ranking */}
+      {activeTab === 'ranking' && (
+        <div className="card p-5">
+          <div className="mb-4">
+            <h3 className="text-lg font-bold text-gray-900">Peringkat Mahasiswa</h3>
+            <p className="text-xs text-gray-500">
+              Diurutkan berdasarkan rata-rata nilai akhir, jumlah quiz, dan keaktifan diskusi dengan AI Tutor.
+            </p>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-gray-200 text-left text-gray-600 bg-gray-50">
+                  <th className="py-3 px-3">Peringkat</th>
+                  <th className="py-3 px-3">Mahasiswa</th>
+                  <th className="py-3 px-3 text-center">Quiz</th>
+                  <th className="py-3 px-3 text-center">Tugas</th>
+                  <th className="py-3 px-3 text-center">Rata-rata</th>
+                  <th className="py-3 px-3 text-center">Grade</th>
+                  <th className="py-3 px-3 text-center">Diskusi AI</th>
+                  <th className="py-3 px-3 text-center">Durasi Avg</th>
+                  <th className="py-3 px-3 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {enrichedStudents.map((s) => (
+                  <tr
+                    key={s.id}
+                    onClick={() => onSelectStudent({ id: s.id, name: s.name, email: s.email })}
+                    className="border-b border-gray-100 hover:bg-gray-50 cursor-pointer transition-colors"
+                  >
+                    <td className="py-3 px-3 font-bold">
+                      {s.rank === 1 ? '🥇 #1' : s.rank === 2 ? '🥈 #2' : s.rank === 3 ? '🥉 #3' : `#${s.rank}`}
+                    </td>
+                    <td className="py-3 px-3">
+                      <p className="font-semibold text-gray-900">{s.name}</p>
+                      <p className="text-xs text-gray-500">{s.email}</p>
+                    </td>
+                    <td className="py-3 px-3 text-center">{s.totalQuizzes} ({s.quizAvg}%)</td>
+                    <td className="py-3 px-3 text-center">{s.totalAssignments} ({s.assignmentAvg}%)</td>
+                    <td className="py-3 px-3 text-center">
+                      <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${getScoreBadgeClass(s.averageScore)}`}>
+                        {s.averageScore}%
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-center font-bold text-gray-800">{s.gradeLetter}</td>
+                    <td className="py-3 px-3 text-center">
+                      {s.aiStatus === 'done' && (
+                        <span className="px-2 py-1 bg-indigo-100 text-indigo-700 rounded text-xs font-medium">
+                          Sudah ({s.aiChatCount})
+                        </span>
+                      )}
+                      {s.aiStatus === 'pending' && (
+                        <span className="px-2 py-1 bg-amber-100 text-amber-700 rounded text-xs font-medium">
+                          Belum ({s.incorrectCount} salah)
+                        </span>
+                      )}
+                      {s.aiStatus === 'perfect' && (
+                        <span className="px-2 py-1 bg-emerald-100 text-emerald-700 rounded text-xs font-medium">
+                          Sempurna
+                        </span>
+                      )}
+                      {s.aiStatus === 'none' && <span className="text-xs text-gray-400">—</span>}
+                    </td>
+                    <td className="py-3 px-3 text-center text-xs text-gray-700">
+                      {s.avgDurationMinutes !== null ? `${s.avgDurationMinutes} mnt` : '—'}
+                    </td>
+                    <td className="py-3 px-3 text-center">
+                      {s.riskLevel === 'high' ? (
+                        <span className="px-2 py-1 bg-red-100 text-red-700 rounded text-xs font-semibold">
+                          Peringatan
+                        </span>
+                      ) : s.riskLevel === 'medium' ? (
+                        <span className="px-2 py-1 bg-amber-100 text-amber-700 rounded text-xs font-semibold">
+                          Perhatian
+                        </span>
+                      ) : (
+                        <span className="px-2 py-1 bg-emerald-100 text-emerald-700 rounded text-xs font-semibold">
+                          Normal
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: Behavior Analysis & Alerts */}
+      {activeTab === 'behavior' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="card p-4 border-l-4 border-red-500">
+              <p className="text-xs font-semibold text-red-600 uppercase">Risiko Tinggi / Indikasi Curiga</p>
+              <p className="text-2xl font-bold text-gray-900 mt-1">{metrics.flaggedCount}</p>
+              <p className="text-xs text-gray-500 mt-1">
+                Pengerjaan &lt; {FAST_SUBMISSION_THRESHOLD_MIN} menit (skor tinggi) atau pelanggaran tab/jendela.
+              </p>
+            </div>
+            <div className="card p-4 border-l-4 border-amber-500">
+              <p className="text-xs font-semibold text-amber-600 uppercase">Belum Diskusi AI Tutor</p>
+              <p className="text-2xl font-bold text-gray-900 mt-1">{metrics.aiPendingCount}</p>
+              <p className="text-xs text-gray-500 mt-1">
+                Mahasiswa yang punya jawaban salah namun belum melakukan diskusi dengan AI.
+              </p>
+            </div>
+            <div className="card p-4 border-l-4 border-blue-500">
+              <p className="text-xs font-semibold text-blue-600 uppercase">Di Bawah KKM (&lt; {PASSING_SCORE}%)</p>
+              <p className="text-2xl font-bold text-gray-900 mt-1">
+                {enrichedStudents.filter((s) => s.totalQuizzes > 0 && s.averageScore < PASSING_SCORE).length}
+              </p>
+              <p className="text-xs text-gray-500 mt-1">
+                Perlu pendampingan tambahan atau review materi oleh dosen.
+              </p>
+            </div>
+          </div>
+
+          <div className="card p-5">
+            <h3 className="text-lg font-bold text-gray-900 mb-3">Daftar Peringatan & Analisis Perilaku</h3>
+            {enrichedStudents.filter((s) => s.riskLevel !== 'normal').length === 0 ? (
+              <div className="text-center py-8 text-sm text-emerald-700 bg-emerald-50 rounded-lg">
+                Tidak ada peringatan perilaku atau indikasi kecurangan terdeteksi saat ini.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {enrichedStudents
+                  .filter((s) => s.riskLevel !== 'normal')
+                  .sort((a, b) => {
+                    const weight = { high: 0, medium: 1, normal: 2 };
+                    return weight[a.riskLevel] - weight[b.riskLevel] || a.rank - b.rank;
+                  })
+                  .map((s) => (
+                    <div
+                      key={s.id}
+                      onClick={() => onSelectStudent({ id: s.id, name: s.name, email: s.email })}
+                      className={`p-4 rounded-lg border cursor-pointer transition-colors ${
+                        s.riskLevel === 'high'
+                          ? 'bg-red-50 border-red-200 hover:bg-red-100'
+                          : 'bg-amber-50 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-gray-900">{s.name}</span>
+                            <span className={`px-2 py-0.5 rounded text-xs font-semibold ${
+                              s.riskLevel === 'high' ? 'bg-red-200 text-red-800' : 'bg-amber-200 text-amber-800'
+                            }`}>
+                              {s.riskLevel === 'high' ? 'Peringatan Tinggi' : 'Perlu Perhatian'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-gray-600">{s.email}</p>
+                          <ul className="mt-2 space-y-1 text-xs text-gray-800 list-disc list-inside">
+                            {s.riskReasons.map((reason, idx) => (
+                              <li key={idx}>{reason}</li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div className="text-left sm:text-right shrink-0">
+                          <p className="text-lg font-bold text-gray-900">{s.averageScore}%</p>
+                          <p className="text-xs text-gray-600">Peringkat #{s.rank}</p>
+                          <p className="text-xs text-primary-600 mt-1">Lihat detail →</p>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: Searchable & Filterable Student List */}
+      {activeTab === 'students' && (
+        <div className="card p-5 space-y-4">
+          <div className="flex flex-col md:flex-row gap-3">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari nama atau email mahasiswa..."
+              className="input-field flex-1"
+            />
+            <select
+              value={filterMode}
+              onChange={(e) => setFilterMode(e.target.value as FilterMode)}
+              className="input-field md:w-52"
+            >
+              <option value="all">Semua Mahasiswa</option>
+              <option value="risk">Peringatan / Perlu Perhatian</option>
+              <option value="ai_done">Sudah Diskusi AI</option>
+              <option value="ai_pending">Belum Diskusi AI</option>
+              <option value="top">Top 5 Peringkat</option>
+            </select>
+            <select
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as SortMode)}
+              className="input-field md:w-52"
+            >
+              <option value="rank">Urutkan: Peringkat Tertinggi</option>
+              <option value="lowest">Urutkan: Nilai Terendah</option>
+              <option value="name">Urutkan: Nama (A-Z)</option>
+              <option value="quizzes">Urutkan: Quiz Terbanyak</option>
+              <option value="fastest">Urutkan: Durasi Tercepat</option>
+            </select>
+          </div>
+
+          {filteredStudents.length === 0 ? (
+            <p className="text-center text-sm text-gray-500 py-8">Tidak ada mahasiswa yang cocok dengan filter.</p>
+          ) : (
+            <div className="space-y-3">
+              {filteredStudents.map((student) => (
+                <div
+                  key={student.id}
+                  onClick={() => onSelectStudent({ id: student.id, name: student.name, email: student.email })}
+                  className="p-4 border border-gray-200 rounded-lg hover:bg-gray-50 hover:border-primary-300 cursor-pointer transition-all"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div className="flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold px-2 py-0.5 bg-gray-100 text-gray-700 rounded">
+                          #{student.rank}
+                        </span>
+                        <h4 className="font-semibold text-gray-900">{student.name}</h4>
+                        {student.aiStatus === 'done' && (
+                          <span className="text-xs px-2 py-0.5 bg-indigo-100 text-indigo-700 rounded font-medium">
+                            Sudah Diskusi AI
+                          </span>
+                        )}
+                        {student.aiStatus === 'pending' && (
+                          <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-700 rounded font-medium">
+                            Belum Diskusi AI
+                          </span>
+                        )}
+                        {student.riskLevel === 'high' && (
+                          <span className="text-xs px-2 py-0.5 bg-red-100 text-red-700 rounded font-semibold">
+                            Peringatan
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm text-gray-600 mt-1">{student.email}</p>
+                    </div>
+                    <div className="flex items-center gap-5 shrink-0">
+                      <div className="text-center">
+                        <p className="text-xs text-gray-500">Quiz</p>
+                        <p className="text-base font-bold text-primary-600">{student.totalQuizzes}</p>
+                      </div>
+                      <div className="text-center">
+                        <p className="text-xs text-gray-500">Tugas</p>
+                        <p className="text-base font-bold text-emerald-600">{student.totalAssignments}</p>
+                      </div>
+                      <div className="text-center">
+                        <p className="text-xs text-gray-500">Rata-rata</p>
+                        <p className={`text-base font-bold px-2 py-0.5 rounded ${getScoreBadgeClass(student.averageScore)}`}>
+                          {student.averageScore}%
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

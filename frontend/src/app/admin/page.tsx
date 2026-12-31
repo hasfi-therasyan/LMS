@@ -9,6 +9,7 @@ import CreateJobsheetModal from '@/components/CreateJobsheetModal';
 import CreateQuizModal from '@/components/CreateQuizModal';
 import EditQuizModal from '@/components/EditQuizModal';
 import QuizSubmissionsModal from '@/components/QuizSubmissionsModal';
+import GradesAnalyticsPanel from '@/components/GradesAnalyticsPanel';
 import ViewAssignmentsModal from '@/components/ViewAssignmentsModal';
 import LMSLayout from '@/components/LMSLayout';
 import StatCard from '@/components/StatCard';
@@ -737,8 +738,10 @@ export default function AdminDashboard() {
       {activeSection === 'grades' && (
         <div className="animate-fade-in">
           <div className="mb-6">
-            <h2 className="text-2xl font-bold text-gray-900 mb-2">Student Grades</h2>
-            <p className="text-sm text-gray-600">View student progress, submissions, and grades</p>
+            <h2 className="text-2xl font-bold text-gray-900 mb-2">Student Grades & Analytics</h2>
+            <p className="text-sm text-gray-600">
+              Analisis nilai, peringkat, status diskusi AI Tutor, dan peringatan perilaku mahasiswa
+            </p>
           </div>
 
           {loading ? (
@@ -750,156 +753,15 @@ export default function AdminDashboard() {
             <div className="card text-center py-12">
               <p className="text-gray-500 mb-2">No student grades available yet.</p>
               <p className="text-sm text-gray-400">Make sure students have submitted quizzes or assignments.</p>
-              <p className="text-xs text-gray-400 mt-2">Check browser console (F12) for debugging information.</p>
             </div>
           ) : (
-            <div className="space-y-6">
-              {/* Overall Statistics */}
-              {(() => {
-                const allQuizSubmissions = studentGrades.flatMap((s: any) => (s.quizSubmissions || []));
-                const withDuration = allQuizSubmissions.filter((s: any) => s.started_at);
-                const durations = withDuration.map((s: any) =>
-                  Math.round((new Date(s.submitted_at).getTime() - new Date(s.started_at).getTime()) / 60000)
-                );
-                const avgDuration = durations.length > 0 ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null;
-                const minDuration = durations.length > 0 ? Math.min(...durations) : null;
-                const maxDuration = durations.length > 0 ? Math.max(...durations) : null;
-                return (
-                  <>
-                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                      <div className="card p-4">
-                        <p className="text-sm text-gray-600">Total Students</p>
-                        <p className="text-2xl font-bold text-gray-900">{studentGrades.length}</p>
-                      </div>
-                      <div className="card p-4">
-                        <p className="text-sm text-gray-600">Students with Quizzes</p>
-                        <p className="text-2xl font-bold text-primary-600">
-                          {studentGrades.filter((s: any) => s.totalQuizzes > 0).length}
-                        </p>
-                      </div>
-                      <div className="card p-4">
-                        <p className="text-sm text-gray-600">Students with Assignments</p>
-                        <p className="text-2xl font-bold text-success-600">
-                          {studentGrades.filter((s: any) => s.totalAssignments > 0).length}
-                        </p>
-                      </div>
-                      <div className="card p-4">
-                        <p className="text-sm text-gray-600">Average Score (All)</p>
-                        <p className="text-2xl font-bold text-purple-600">
-                          {studentGrades.length > 0
-                            ? Math.round(
-                                studentGrades.reduce((sum: number, s: any) => sum + s.averageScore, 0) / studentGrades.length
-                              )
-                            : 0}%
-                        </p>
-                      </div>
-                    </div>
-                    {/* Quiz duration stats */}
-                    {withDuration.length > 0 && (
-                      <div className="card p-6">
-                        <h3 className="text-lg font-bold text-gray-900 mb-4">Statistik Durasi Pengerjaan Quiz</h3>
-                        <p className="text-sm text-gray-600 mb-4">Durasi dihitung dari saat mahasiswa membuka quiz sampai submit (hanya submission dengan data durasi).</p>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
-                          <div className="p-4 bg-blue-50 rounded-lg">
-                            <p className="text-xs text-gray-600">Submissions dengan durasi</p>
-                            <p className="text-2xl font-bold text-blue-700">{withDuration.length}</p>
-                          </div>
-                          <div className="p-4 bg-green-50 rounded-lg">
-                            <p className="text-xs text-gray-600">Rata-rata durasi</p>
-                            <p className="text-2xl font-bold text-green-700">{avgDuration != null ? `${avgDuration} menit` : '—'}</p>
-                          </div>
-                          <div className="p-4 bg-amber-50 rounded-lg">
-                            <p className="text-xs text-gray-600">Durasi tercepat</p>
-                            <p className="text-2xl font-bold text-amber-700">{minDuration != null ? `${minDuration} menit` : '—'}</p>
-                          </div>
-                          <div className="p-4 bg-red-50 rounded-lg">
-                            <p className="text-xs text-gray-600">Durasi terlama</p>
-                            <p className="text-2xl font-bold text-red-700">{maxDuration != null ? `${maxDuration} menit` : '—'}</p>
-                          </div>
-                        </div>
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-sm">
-                            <thead>
-                              <tr className="border-b border-gray-200 text-left text-gray-600">
-                                <th className="py-2 pr-2">Quiz</th>
-                                <th className="py-2 pr-2">Mahasiswa</th>
-                                <th className="py-2 pr-2">Skor</th>
-                                <th className="py-2 pr-2">Durasi</th>
-                                <th className="py-2">Tanggal</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {withDuration
-                                .sort((a: any, b: any) => new Date(b.submitted_at).getTime() - new Date(a.submitted_at).getTime())
-                                .map((s: any) => {
-                                  const durationMin = Math.round((new Date(s.submitted_at).getTime() - new Date(s.started_at).getTime()) / 60000);
-                                  const student = studentGrades.find((g: any) => g.id === s.student_id);
-                                  return (
-                                    <tr key={s.id} className="border-b border-gray-100">
-                                      <td className="py-2 pr-2 font-medium">{s.quizzes?.title || 'Quiz'}</td>
-                                      <td className="py-2 pr-2">{student?.name || s.profiles?.full_name || '—'}</td>
-                                      <td className="py-2 pr-2">{s.score} / {s.total_points}</td>
-                                      <td className="py-2 pr-2">{durationMin} menit</td>
-                                      <td className="py-2">{new Date(s.submitted_at).toLocaleDateString('id-ID')}</td>
-                                    </tr>
-                                  );
-                                })}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
-
-              {/* Student List */}
-              <div className="card">
-                <h3 className="text-lg font-bold text-gray-900 mb-4">Student List</h3>
-                <div className="space-y-4">
-                  {studentGrades.map((student) => (
-                    <div
-                      key={student.id}
-                      onClick={() => {
-                        setSelectedStudent({ id: student.id, name: student.name, email: student.email });
-                        setShowStudentDetail(true);
-                      }}
-                      className="p-4 border border-gray-200 rounded-lg hover:bg-gray-50 hover:border-primary-300 cursor-pointer transition-all"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1">
-                          <h4 className="font-semibold text-gray-900">{student.name}</h4>
-                          <p className="text-sm text-gray-600">{student.email}</p>
-                        </div>
-                        <div className="flex items-center space-x-6">
-                          <div className="text-center">
-                            <p className="text-xs text-gray-500">Quizzes</p>
-                            <p className="text-lg font-bold text-primary-600">{student.totalQuizzes}</p>
-                          </div>
-                          <div className="text-center">
-                            <p className="text-xs text-gray-500">Assignments</p>
-                            <p className="text-lg font-bold text-success-600">{student.totalAssignments}</p>
-                          </div>
-                          <div className="text-center">
-                            <p className="text-xs text-gray-500">Average</p>
-                            <p className={`text-lg font-bold ${
-                              student.averageScore >= 70 ? 'text-success-600' :
-                              student.averageScore >= 50 ? 'text-warning-600' :
-                              'text-gray-600'
-                            }`}>
-                              {student.averageScore}%
-                            </p>
-                          </div>
-                          <svg className="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-                          </svg>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <GradesAnalyticsPanel
+              studentGrades={studentGrades}
+              onSelectStudent={(student) => {
+                setSelectedStudent(student);
+                setShowStudentDetail(true);
+              }}
+            />
           )}
         </div>
       )}
