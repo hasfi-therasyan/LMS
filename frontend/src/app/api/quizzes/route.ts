@@ -8,6 +8,7 @@ import { NextRequest } from 'next/server';
 import { authenticate, requireRole, createErrorResponse, createSuccessResponse } from '@/lib/api/middleware/auth';
 import { supabase } from '@/lib/api/config/supabase';
 import { downloadAndExtractText } from '@/lib/api/utils/quizHelpers';
+import { evaluateQuizSchedule } from '@/lib/quizSchedule';
 import { z } from 'zod';
 
 const createQuizSchema = z.object({
@@ -43,10 +44,7 @@ export async function GET(request: NextRequest) {
       )
     `);
 
-    if (user.role === 'mahasiswa') {
-      // Mahasiswa only see published (online) quizzes
-      query = query.eq('is_published', true);
-    } else if (user.role === 'admin') {
+    if (user.role === 'admin') {
       const { data: classes } = await supabase
         .from('classes')
         .select('id')
@@ -66,7 +64,31 @@ export async function GET(request: NextRequest) {
       throw error;
     }
 
-    return createSuccessResponse(data);
+    // Auto-sync scheduled quizzes with current WIB time (auto-open / auto-archive)
+    const now = new Date();
+    const syncedQuizzes = await Promise.all(
+      (data || []).map(async (quiz: any) => {
+        const evalResult = evaluateQuizSchedule(quiz, now);
+        if (evalResult.hasSchedule && (evalResult.shouldAutoPublish || evalResult.shouldAutoArchive)) {
+          const nextPublished = evalResult.isCurrentlyOpen;
+          const { error: syncError } = await supabase
+            .from('quizzes')
+            .update({ is_published: nextPublished })
+            .eq('id', quiz.id);
+          if (!syncError) {
+            return { ...quiz, is_published: nextPublished };
+          }
+        }
+        return quiz;
+      })
+    );
+
+    if (user.role === 'mahasiswa') {
+      // Mahasiswa only see published (currently open) quizzes
+      return createSuccessResponse(syncedQuizzes.filter((q: any) => q.is_published));
+    }
+
+    return createSuccessResponse(syncedQuizzes);
   } catch (error: any) {
     if (error.message?.includes('authorization')) {
       return createErrorResponse('Missing or invalid authorization header', 401);

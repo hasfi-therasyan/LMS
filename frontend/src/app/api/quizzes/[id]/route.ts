@@ -7,6 +7,7 @@
 import { NextRequest } from 'next/server';
 import { authenticate, requireRole, createErrorResponse, createSuccessResponse } from '@/lib/api/middleware/auth';
 import { supabase } from '@/lib/api/config/supabase';
+import { evaluateQuizSchedule } from '@/lib/quizSchedule';
 import { z } from 'zod';
 
 const updateQuizSchema = z.object({
@@ -52,8 +53,39 @@ export async function GET(
       return createErrorResponse('Quiz not found', 404);
     }
 
-    if (user.role === 'mahasiswa' && !quiz.is_published) {
-      return createErrorResponse('Quiz not found', 404);
+    if (user.role === 'mahasiswa') {
+      const scheduleEval = evaluateQuizSchedule(quiz);
+      if (scheduleEval.hasSchedule && (scheduleEval.shouldAutoPublish || scheduleEval.shouldAutoArchive)) {
+        await supabase
+          .from('quizzes')
+          .update({ is_published: scheduleEval.isCurrentlyOpen })
+          .eq('id', quiz.id);
+        quiz.is_published = scheduleEval.isCurrentlyOpen;
+      }
+
+      // Allow mahasiswa to still view results if they already submitted
+      const { data: submittedCheck } = await supabase
+        .from('quiz_submissions')
+        .select('id')
+        .eq('quiz_id', params.id)
+        .eq('student_id', user.id)
+        .maybeSingle();
+
+      if (!submittedCheck && !quiz.is_published) {
+        if (scheduleEval.hasSchedule && scheduleEval.status === 'scheduled_waiting') {
+          return createErrorResponse(
+            `Quiz belum dibuka. Jadwal pengerjaan: ${quiz.start_time}–${quiz.end_time} WIB (sekarang ${scheduleEval.currentWIB} WIB).`,
+            403
+          );
+        }
+        if (scheduleEval.hasSchedule && scheduleEval.status === 'scheduled_expired') {
+          return createErrorResponse(
+            `Waktu quiz sudah berakhir (${quiz.end_time} WIB) dan quiz telah diarsipkan otomatis.`,
+            403
+          );
+        }
+        return createErrorResponse('Quiz not found', 404);
+      }
     }
 
     // Get questions

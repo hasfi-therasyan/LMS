@@ -13,6 +13,7 @@ import GradesAnalyticsPanel from '@/components/GradesAnalyticsPanel';
 import ViewAssignmentsModal from '@/components/ViewAssignmentsModal';
 import LMSLayout from '@/components/LMSLayout';
 import StatCard from '@/components/StatCard';
+import { evaluateQuizSchedule, getCurrentWIBString } from '@/lib/quizSchedule';
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Cell } from 'recharts';
 
 export const dynamic = 'force-dynamic';
@@ -41,6 +42,8 @@ interface Quiz {
   description: string;
   created_at: string;
   is_published?: boolean;
+  start_time?: string | null;
+  end_time?: string | null;
   classes: {
     id: string;
     name: string;
@@ -67,6 +70,18 @@ export default function AdminDashboard() {
   const [studentGrades, setStudentGrades] = useState<any[]>([]);
   const [selectedStudent, setSelectedStudent] = useState<{ id: string; name: string; email: string } | null>(null);
   const [showStudentDetail, setShowStudentDetail] = useState(false);
+  const [wibNow, setWibNow] = useState<string>(() => getCurrentWIBString());
+  const [editingScheduleQuizId, setEditingScheduleQuizId] = useState<string | null>(null);
+  const [scheduleStart, setScheduleStart] = useState<string>('');
+  const [scheduleEnd, setScheduleEnd] = useState<string>('');
+  const [savingSchedule, setSavingSchedule] = useState<boolean>(false);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setWibNow(getCurrentWIBString());
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Listen to hash changes
   useEffect(() => {
@@ -241,6 +256,55 @@ export default function AdminDashboard() {
       loadData();
     } catch (error: any) {
       toast.error(error.response?.data?.error || error.response?.data?.message || 'Gagal mengubah status quiz');
+    }
+  };
+
+  const handleOpenScheduleEditor = (quiz: Quiz) => {
+    if (editingScheduleQuizId === quiz.id) {
+      setEditingScheduleQuizId(null);
+      return;
+    }
+    setEditingScheduleQuizId(quiz.id);
+    setScheduleStart(quiz.start_time || '');
+    setScheduleEnd(quiz.end_time || '');
+  };
+
+  const handleSaveQuizSchedule = async (quizId: string) => {
+    if (!scheduleStart || !scheduleEnd) {
+      toast.error('Isi Jam Mulai dan Jam Selesai (WIB).');
+      return;
+    }
+    if (scheduleStart === scheduleEnd) {
+      toast.error('Jam Mulai dan Jam Selesai tidak boleh sama.');
+      return;
+    }
+    setSavingSchedule(true);
+    try {
+      const res = await apiClient.updateQuizSchedule(quizId, {
+        startTime: scheduleStart,
+        endTime: scheduleEnd
+      });
+      toast.success(res.data?.message || 'Jadwal quiz WIB berhasil disimpan!');
+      setEditingScheduleQuizId(null);
+      loadData();
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || error.response?.data?.message || 'Gagal menyimpan jadwal quiz');
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleClearQuizSchedule = async (quizId: string) => {
+    setSavingSchedule(true);
+    try {
+      await apiClient.updateQuizSchedule(quizId, { startTime: null, endTime: null });
+      toast.success('Jadwal otomatis dihapus.');
+      setEditingScheduleQuizId(null);
+      loadData();
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || error.response?.data?.message || 'Gagal menghapus jadwal quiz');
+    } finally {
+      setSavingSchedule(false);
     }
   };
 
@@ -651,10 +715,12 @@ export default function AdminDashboard() {
       {/* Quizzes Section */}
       {activeSection === 'quizzes' && (
         <div>
-          <div className="flex items-center justify-between mb-6">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-6">
             <div>
               <h2 className="text-xl font-semibold text-gray-900">Quiz Management</h2>
-              <p className="text-sm text-gray-600 mt-1">Create and manage all quizzes</p>
+              <p className="text-sm text-gray-600 mt-1">
+                Atur jadwal buka/tutup otomatis dalam waktu WIB (<span className="font-semibold text-primary-600">{wibNow} WIB</span>)
+              </p>
             </div>
             <button
               onClick={() => setShowCreateQuiz(true)}
@@ -670,8 +736,11 @@ export default function AdminDashboard() {
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {quizzes.map((quiz) => (
-                <div key={quiz.id} className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 hover:shadow-md transition-shadow">
+              {quizzes.map((quiz) => {
+                const scheduleEval = evaluateQuizSchedule(quiz);
+                const isEditingSchedule = editingScheduleQuizId === quiz.id;
+                return (
+                <div key={quiz.id} className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 hover:shadow-md transition-shadow flex flex-col">
                   <div className="flex items-start justify-between mb-4">
                     <div className="w-12 h-12 bg-accent-100 rounded-lg flex items-center justify-center">
                       <svg className="w-6 h-6 text-accent-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -690,9 +759,91 @@ export default function AdminDashboard() {
                   <h3 className="text-lg font-semibold text-gray-900 mb-2">{quiz.title}</h3>
                   <p className="text-sm text-gray-500 mb-3">{quiz.classes?.name || 'No class'}</p>
                   {quiz.description && (
-                    <p className="text-sm text-gray-600 mb-4 line-clamp-2">{quiz.description}</p>
+                    <p className="text-sm text-gray-600 mb-3 line-clamp-2">{quiz.description}</p>
                   )}
-                  <div className="flex items-center justify-end flex-wrap gap-2 pt-4 border-t border-gray-100">
+
+                  {/* Jadwal WIB Status & Editor */}
+                  <div className="mb-4 p-3 rounded-lg bg-gray-50 border border-gray-200">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <svg className="w-4 h-4 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                        <span className={
+                          scheduleEval.status === 'scheduled_open'
+                            ? 'text-green-700 font-semibold'
+                            : scheduleEval.status === 'scheduled_waiting'
+                              ? 'text-blue-700 font-semibold'
+                              : scheduleEval.status === 'scheduled_expired'
+                                ? 'text-red-700 font-semibold'
+                                : 'text-gray-600'
+                        }>
+                          {scheduleEval.label}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenScheduleEditor(quiz)}
+                        className="text-xs font-semibold text-primary-600 hover:text-primary-700 shrink-0"
+                      >
+                        {isEditingSchedule ? 'Tutup' : scheduleEval.hasSchedule ? 'Ubah Jam' : 'Atur Jam'}
+                      </button>
+                    </div>
+
+                    {isEditingSchedule && (
+                      <div className="mt-3 pt-3 border-t border-gray-200 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                              Mulai (WIB)
+                            </label>
+                            <input
+                              type="time"
+                              value={scheduleStart}
+                              onChange={(e) => setScheduleStart(e.target.value)}
+                              className="w-full px-2 py-1.5 text-xs border border-gray-300 rounded-md focus:ring-1 focus:ring-primary-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                              Selesai (WIB)
+                            </label>
+                            <input
+                              type="time"
+                              value={scheduleEnd}
+                              onChange={(e) => setScheduleEnd(e.target.value)}
+                              className="w-full px-2 py-1.5 text-xs border border-gray-300 rounded-md focus:ring-1 focus:ring-primary-500"
+                            />
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-gray-500">
+                          Quiz otomatis terbuka saat jam mulai &amp; terarsip otomatis saat jam selesai (WIB).
+                        </p>
+                        <div className="flex items-center justify-end gap-2">
+                          {scheduleEval.hasSchedule && (
+                            <button
+                              type="button"
+                              disabled={savingSchedule}
+                              onClick={() => handleClearQuizSchedule(quiz.id)}
+                              className="px-2.5 py-1 text-xs font-medium text-gray-600 bg-white border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-50"
+                            >
+                              Hapus
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={savingSchedule}
+                            onClick={() => handleSaveQuizSchedule(quiz.id)}
+                            className="px-3 py-1 text-xs font-semibold text-white bg-primary-600 rounded hover:bg-primary-700 disabled:opacity-50"
+                          >
+                            {savingSchedule ? 'Menyimpan...' : 'Simpan Jadwal'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-auto flex items-center justify-end flex-wrap gap-2 pt-4 border-t border-gray-100">
                     {quiz.is_published ? (
                       <button
                         onClick={() => handleSetQuizPublish(quiz.id, false)}
@@ -728,7 +879,8 @@ export default function AdminDashboard() {
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

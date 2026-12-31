@@ -78,6 +78,8 @@ export const apiClient = {
   updateQuiz: (id: string, data: any) => api.put(`/quizzes/${id}`, data),
   setQuizPublish: (id: string, isPublished: boolean) =>
     api.patch(`/quizzes/${id}/publish`, { is_published: isPublished }),
+  updateQuizSchedule: (id: string, data: { startTime: string | null; endTime: string | null }) =>
+    api.patch(`/quizzes/${id}/schedule`, data),
   deleteQuiz: (id: string) => api.delete(`/quizzes/${id}`),
   submitQuiz: (quizId: string, data: { answers: Array<{ questionId: string; answer: string }>; startedAt?: string }) =>
     api.post(`/quizzes/${quizId}/submit`, data),

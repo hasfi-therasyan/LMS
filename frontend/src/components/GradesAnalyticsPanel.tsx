@@ -76,11 +76,32 @@ type TrendChartMode = 'line' | 'area' | 'bar';
 type FilterMode = 'all' | 'risk' | 'ai_done' | 'ai_pending' | 'top';
 type SortMode = 'rank' | 'lowest' | 'name' | 'quizzes' | 'fastest';
 
-const FAST_SUBMISSION_THRESHOLD_MIN = 2; // < 2 minutes for high score is flagged as suspiciously fast
 const PASSING_SCORE = 70;
 
 const DIST_COLORS = ['#ef4444', '#f59e0b', '#3b82f6', '#10b981'];
 const PIE_COLORS = ['#10b981', '#f59e0b', '#6366f1', '#94a3b8'];
+
+function getMedian(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 0) {
+    return Math.round(((sorted[mid - 1] + sorted[mid]) / 2) * 10) / 10;
+  }
+  return Math.round(sorted[mid] * 10) / 10;
+}
+
+interface QuizFairnessMeta {
+  quizId: string;
+  title: string;
+  className: string;
+  submissionCount: number;
+  questionCount: number;
+  medianDuration: number | null;
+  fairFastThreshold: number;
+  avgScore: number;
+  flaggedCount: number;
+}
 
 function getGradeLetter(score: number): string {
   if (score >= 85) return 'A';
@@ -112,34 +133,138 @@ export default function GradesAnalyticsPanel({
   onSelectStudent: (student: { id: string; name: string; email: string }) => void;
 }) {
   const [activeTab, setActiveTab] = useState<GradesTab>('overview');
+  const [selectedQuizId, setSelectedQuizId] = useState<string>('all');
   const [trendMode, setTrendMode] = useState<TrendChartMode>('area');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [sortMode, setSortMode] = useState<SortMode>('rank');
 
+  // 1. Compute fair per-quiz baseline statistics independently for EACH quiz
+  const quizMetaMap = useMemo<Map<string, QuizFairnessMeta>>(() => {
+    const grouped = new Map<string, {
+      quizId: string;
+      title: string;
+      className: string;
+      subs: any[];
+    }>();
+
+    studentGrades.forEach((s) => {
+      (s.quizSubmissions || []).forEach((sub: any) => {
+        const qId = sub.quiz_id || sub.quizzes?.id || 'unknown';
+        let existing = grouped.get(qId);
+        if (!existing) {
+          existing = {
+            quizId: qId,
+            title: sub.quizzes?.title || 'Quiz',
+            className: sub.quizzes?.classes?.name || sub.quizzes?.classes?.code || '',
+            subs: []
+          };
+          grouped.set(qId, existing);
+        }
+        existing.subs.push(sub);
+      });
+    });
+
+    const result = new Map<string, QuizFairnessMeta>();
+
+    grouped.forEach((entry) => {
+      const durations = entry.subs
+        .map(getDurationMinutes)
+        .filter((d): d is number => d !== null);
+      const medianDuration = getMedian(durations);
+      const questionCount = entry.subs.reduce(
+        (max, sub) => Math.max(max, Number(sub.total_questions) || 0),
+        0
+      );
+      const baseMinMinutes = Math.max(0.5, Math.round(questionCount * 0.25 * 10) / 10);
+      const fairFastThreshold =
+        medianDuration !== null && durations.length >= 3
+          ? Math.round(Math.min(medianDuration * 0.35, Math.max(baseMinMinutes * 2, 2.5)) * 10) / 10
+          : baseMinMinutes;
+
+      let scoreSum = 0;
+      let flaggedCount = 0;
+
+      entry.subs.forEach((sub) => {
+        const pct = sub.total_points > 0 ? Math.round((sub.score / sub.total_points) * 100) : 0;
+        scoreSum += pct;
+        const dur = getDurationMinutes(sub);
+        const viol = Number(sub.tab_violations ?? sub.violation_count) || 0;
+        if (viol > 0 || (dur !== null && dur < fairFastThreshold && pct >= 70)) {
+          flaggedCount += 1;
+        }
+      });
+
+      result.set(entry.quizId, {
+        quizId: entry.quizId,
+        title: entry.title,
+        className: entry.className,
+        submissionCount: entry.subs.length,
+        questionCount,
+        medianDuration,
+        fairFastThreshold,
+        avgScore: entry.subs.length > 0 ? Math.round(scoreSum / entry.subs.length) : 0,
+        flaggedCount
+      });
+    });
+
+    return result;
+  }, [studentGrades]);
+
+  const quizList = useMemo<QuizFairnessMeta[]>(
+    () => Array.from(quizMetaMap.values()).sort((a, b) => a.title.localeCompare(b.title)),
+    [quizMetaMap]
+  );
+
+  const selectedQuizMeta = selectedQuizId === 'all' ? null : quizMetaMap.get(selectedQuizId) || null;
+
+  // 2. Scope submissions & evaluate fairness PER QUIZ
   const enrichedStudents = useMemo<EnrichedStudent[]>(() => {
     const mapped = studentGrades.map((s) => {
+      const scopedQuizSubs =
+        selectedQuizId === 'all'
+          ? s.quizSubmissions
+          : s.quizSubmissions.filter((sub: any) => (sub.quiz_id || sub.quizzes?.id) === selectedQuizId);
+
+      const scopedQuizScores = scopedQuizSubs.map((sub: any) => ({
+        score: sub.total_points > 0 ? Math.round((sub.score / sub.total_points) * 100) : 0,
+        quizTitle: sub.quizzes?.title || 'Quiz',
+        date: new Date(sub.submitted_at).toLocaleDateString('id-ID', { month: 'short', day: 'numeric' }),
+        dateValue: new Date(sub.submitted_at).getTime(),
+        durationMinutes: getDurationMinutes(sub)
+      }));
+
+      const scopedAssignments = selectedQuizId === 'all' ? s.assignments : [];
+      const scopedAssignmentScores = selectedQuizId === 'all' ? s.assignmentScores : [];
+      const scopedAllScores = [...scopedQuizScores, ...scopedAssignmentScores].sort(
+        (a, b) => a.dateValue - b.dateValue
+      );
+
       const quizAvg =
-        s.quizScores.length > 0
-          ? Math.round(s.quizScores.reduce((acc, q) => acc + q.score, 0) / s.quizScores.length)
+        scopedQuizScores.length > 0
+          ? Math.round(scopedQuizScores.reduce((acc, q) => acc + q.score, 0) / scopedQuizScores.length)
           : 0;
       const assignmentAvg =
-        s.assignmentScores.length > 0
-          ? Math.round(s.assignmentScores.reduce((acc, a) => acc + a.score, 0) / s.assignmentScores.length)
+        scopedAssignmentScores.length > 0
+          ? Math.round(scopedAssignmentScores.reduce((acc, a) => acc + a.score, 0) / scopedAssignmentScores.length)
+          : 0;
+      const averageScore =
+        scopedAllScores.length > 0
+          ? Math.round(scopedAllScores.reduce((acc, item) => acc + item.score, 0) / scopedAllScores.length)
           : 0;
 
-      const aiChatCount = s.quizSubmissions.reduce((acc, sub) => acc + (Number(sub.ai_chat_count) || 0), 0);
-      const incorrectCount = s.quizSubmissions.reduce((acc, sub) => {
+      const aiChatCount = scopedQuizSubs.reduce((acc, sub) => acc + (Number(sub.ai_chat_count) || 0), 0);
+      const incorrectCount = scopedQuizSubs.reduce((acc, sub) => {
         if (typeof sub.incorrect_count === 'number') return acc + sub.incorrect_count;
         return acc + (sub.score < sub.total_points ? 1 : 0);
       }, 0);
-      const totalQuestions = s.quizSubmissions.reduce((acc, sub) => acc + (Number(sub.total_questions) || 0), 0);
-      const violationCount = s.quizSubmissions.reduce(
+      const totalQuestions = scopedQuizSubs.reduce((acc, sub) => acc + (Number(sub.total_questions) || 0), 0);
+      const violationCount = scopedQuizSubs.reduce(
         (acc, sub) => acc + (Number(sub.tab_violations ?? sub.violation_count) || 0),
         0
       );
 
-      const durations = s.quizSubmissions
+      const durations = scopedQuizSubs
         .map(getDurationMinutes)
         .filter((d): d is number => d !== null);
       const avgDurationMinutes =
@@ -149,18 +274,40 @@ export default function GradesAnalyticsPanel({
       const minDurationMinutes = durations.length > 0 ? Math.min(...durations) : null;
 
       let fastSuspiciousCount = 0;
-      s.quizSubmissions.forEach((sub) => {
+      const riskReasons: string[] = [];
+      let riskLevel: EnrichedStudent['riskLevel'] = 'normal';
+
+      // Fair per-quiz anomaly evaluation (each submission compared ONLY to its own quiz baseline)
+      scopedQuizSubs.forEach((sub: any) => {
+        const qId = sub.quiz_id || sub.quizzes?.id || 'unknown';
+        const qMeta = quizMetaMap.get(qId);
+        const qTitle = qMeta?.title || sub.quizzes?.title || 'Quiz';
         const dur = getDurationMinutes(sub);
-        const pct = sub.total_points > 0 ? (sub.score / sub.total_points) * 100 : 0;
-        if (dur !== null && dur < FAST_SUBMISSION_THRESHOLD_MIN && pct >= 70) {
+        const pct = sub.total_points > 0 ? Math.round((sub.score / sub.total_points) * 100) : 0;
+        const viol = Number(sub.tab_violations ?? sub.violation_count) || 0;
+        const threshold = qMeta?.fairFastThreshold ?? 0.5;
+
+        if (viol > 0) {
+          riskReasons.push(`[${qTitle}] Terdeteksi ${viol} pelanggaran tab/jendela`);
+          riskLevel = 'high';
+        }
+        if (dur !== null && dur < threshold && pct >= 70) {
           fastSuspiciousCount += 1;
+          const medianText =
+            qMeta?.medianDuration !== null && qMeta?.medianDuration !== undefined
+              ? `, median kelas ${qMeta.medianDuration} mnt`
+              : '';
+          riskReasons.push(
+            `[${qTitle}] Selesai ${dur} mnt (batas adil ${threshold} mnt${medianText}) • skor ${pct}%`
+          );
+          riskLevel = 'high';
         }
       });
 
       const needsReviewCount = Math.max(0, incorrectCount - aiChatCount);
 
       let aiStatus: EnrichedStudent['aiStatus'] = 'none';
-      if (s.totalQuizzes === 0) {
+      if (scopedQuizSubs.length === 0) {
         aiStatus = 'none';
       } else if (incorrectCount === 0) {
         aiStatus = 'perfect';
@@ -170,22 +317,11 @@ export default function GradesAnalyticsPanel({
         aiStatus = 'pending';
       }
 
-      const riskReasons: string[] = [];
-      let riskLevel: EnrichedStudent['riskLevel'] = 'normal';
-
-      if (violationCount > 0) {
-        riskReasons.push(`Terdeteksi ${violationCount} pelanggaran tab/jendela`);
-        riskLevel = 'high';
-      }
-      if (fastSuspiciousCount > 0) {
-        riskReasons.push(`${fastSuspiciousCount} quiz selesai sangat cepat (< ${FAST_SUBMISSION_THRESHOLD_MIN} mnt) dengan nilai tinggi`);
-        riskLevel = 'high';
-      }
-      if (s.totalQuizzes > 0 && s.averageScore < 50) {
-        riskReasons.push(`Rata-rata nilai sangat rendah (${s.averageScore}%)`);
-        if (riskLevel !== 'high') riskLevel = 'medium';
-      } else if (s.totalQuizzes > 0 && s.averageScore < PASSING_SCORE) {
-        riskReasons.push(`Di bawah KKM (${s.averageScore}% < ${PASSING_SCORE}%)`);
+      if (scopedQuizSubs.length > 0 && averageScore < 50) {
+        riskReasons.push(`Rata-rata nilai sangat rendah (${averageScore}%)`);
+        if (riskLevel === 'normal') riskLevel = 'medium';
+      } else if (scopedQuizSubs.length > 0 && averageScore < PASSING_SCORE) {
+        riskReasons.push(`Di bawah KKM (${averageScore}% < ${PASSING_SCORE}%)`);
         if (riskLevel === 'normal') riskLevel = 'medium';
       }
       if (aiStatus === 'pending') {
@@ -195,6 +331,14 @@ export default function GradesAnalyticsPanel({
 
       return {
         ...s,
+        quizSubmissions: scopedQuizSubs,
+        assignments: scopedAssignments,
+        quizScores: scopedQuizScores,
+        assignmentScores: scopedAssignmentScores,
+        allScores: scopedAllScores,
+        averageScore,
+        totalQuizzes: scopedQuizSubs.length,
+        totalAssignments: scopedAssignmentScores.length,
         rank: 0,
         quizAvg,
         assignmentAvg,
@@ -209,12 +353,17 @@ export default function GradesAnalyticsPanel({
         aiStatus,
         riskLevel,
         riskReasons,
-        gradeLetter: getGradeLetter(s.averageScore)
+        gradeLetter: getGradeLetter(averageScore)
       };
     });
 
-    // Assign ranking (averageScore desc, then totalQuizzes desc, then aiChatCount desc)
+    // When inspecting a single quiz, keep students who submitted that quiz first
     const sortedForRank = [...mapped].sort((a, b) => {
+      if (selectedQuizId !== 'all') {
+        if ((b.totalQuizzes > 0 ? 1 : 0) !== (a.totalQuizzes > 0 ? 1 : 0)) {
+          return (b.totalQuizzes > 0 ? 1 : 0) - (a.totalQuizzes > 0 ? 1 : 0);
+        }
+      }
       if (b.averageScore !== a.averageScore) return b.averageScore - a.averageScore;
       if (b.totalQuizzes !== a.totalQuizzes) return b.totalQuizzes - a.totalQuizzes;
       return b.aiChatCount - a.aiChatCount;
@@ -228,7 +377,7 @@ export default function GradesAnalyticsPanel({
     return mapped
       .map((s) => ({ ...s, rank: rankMap.get(s.id) || 0 }))
       .sort((a, b) => a.rank - b.rank);
-  }, [studentGrades]);
+  }, [studentGrades, selectedQuizId, quizMetaMap]);
 
   // Overall metrics
   const metrics = useMemo(() => {
@@ -344,13 +493,16 @@ export default function GradesAnalyticsPanel({
         const dur = getDurationMinutes(sub);
         if (dur === null) return;
         const score = sub.total_points > 0 ? Math.round((sub.score / sub.total_points) * 100) : 0;
+        const qId = sub.quiz_id || sub.quizzes?.id || 'unknown';
+        const qMeta = quizMetaMap.get(qId);
+        const threshold = qMeta?.fairFastThreshold ?? 0.5;
         const point = {
           duration: dur,
           score,
           student: s.name,
           quiz: sub.quizzes?.title || 'Quiz'
         };
-        if (dur < FAST_SUBMISSION_THRESHOLD_MIN && score >= 70) {
+        if (dur < threshold && score >= 70) {
           flagged.push(point);
         } else {
           normal.push(point);
@@ -359,7 +511,7 @@ export default function GradesAnalyticsPanel({
     });
 
     return { normal, flagged };
-  }, [enrichedStudents]);
+  }, [enrichedStudents, quizMetaMap]);
 
   const filteredStudents = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
@@ -455,6 +607,65 @@ export default function GradesAnalyticsPanel({
 
   return (
     <div className="space-y-6">
+      {/* Per-Quiz Grouping & Combined View Selector */}
+      {quizList.length > 0 && (
+        <div className="card p-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
+            <div>
+              <p className="text-sm font-bold text-gray-900">Filter Cakupan Analisis</p>
+              <p className="text-xs text-gray-500">
+                Pilih <strong>Gabungan</strong> atau pilih <strong>per quiz</strong> agar peringkat dan deteksi kecurangan dievaluasi secara adil.
+              </p>
+            </div>
+            {selectedQuizMeta && (
+              <div className="flex flex-wrap gap-2 text-xs">
+                <span className="px-2.5 py-1 bg-blue-50 text-blue-700 rounded-md font-medium">
+                  Median Durasi: {selectedQuizMeta.medianDuration !== null ? `${selectedQuizMeta.medianDuration} mnt` : '—'}
+                </span>
+                <span className="px-2.5 py-1 bg-amber-50 text-amber-700 rounded-md font-medium">
+                  Batas Adil Cepat: &lt; {selectedQuizMeta.fairFastThreshold} mnt
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setSelectedQuizId('all')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                selectedQuizId === 'all'
+                  ? 'bg-gray-900 text-white'
+                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+              }`}
+            >
+              Gabungan (Semua Quiz)
+            </button>
+            {quizList.map((q) => (
+              <button
+                key={q.quizId}
+                onClick={() => setSelectedQuizId(q.quizId)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 ${
+                  selectedQuizId === q.quizId
+                    ? 'bg-primary-600 text-white'
+                    : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                }`}
+              >
+                <span>{q.title}</span>
+                <span className={`px-1.5 py-0.5 rounded text-[10px] ${
+                  selectedQuizId === q.quizId ? 'bg-white/20 text-white' : 'bg-white text-gray-600'
+                }`}>
+                  {q.submissionCount}
+                </span>
+                {q.flaggedCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-500 text-white">
+                    {q.flaggedCount}⚠
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Header & Navigation Bar */}
       <div className="card p-4 sm:p-5">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
@@ -673,13 +884,62 @@ export default function GradesAnalyticsPanel({
             </div>
           </div>
 
+          {/* Per-Quiz Summary Comparison (only in Combined view) */}
+          {selectedQuizId === 'all' && quizList.length > 0 && (
+            <div className="card p-5">
+              <div className="mb-4">
+                <h3 className="text-base font-bold text-gray-900">Perbandingan Per Quiz (Rata-rata &amp; Peringatan)</h3>
+                <p className="text-xs text-gray-500">
+                  Klik salah satu quiz di bagian atas untuk melihat detail analitik dan standar kewajaran per quiz.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mb-4">
+                {quizList.map((q) => (
+                  <div
+                    key={q.quizId}
+                    onClick={() => setSelectedQuizId(q.quizId)}
+                    className="p-3.5 rounded-lg border border-gray-200 hover:border-primary-400 hover:bg-primary-50/30 cursor-pointer transition-all"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-sm text-gray-900">{q.title}</p>
+                        <p className="text-[11px] text-gray-500">{q.className || 'Quiz'}</p>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded text-xs font-bold ${getScoreBadgeClass(q.avgScore)}`}>
+                        {q.avgScore}%
+                      </span>
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-gray-600">
+                      <span>{q.submissionCount} submisi</span>
+                      <span>Median: {q.medianDuration !== null ? `${q.medianDuration}m` : '—'}</span>
+                      <span>Batas cepat: &lt;{q.fairFastThreshold}m</span>
+                      {q.flaggedCount > 0 && (
+                        <span className="text-red-600 font-semibold">{q.flaggedCount} peringatan</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <ResponsiveContainer width="100%" height={240}>
+                <BarChart data={quizList.map((q) => ({ name: q.title.length > 16 ? `${q.title.slice(0, 16)}…` : q.title, 'Rata-rata (%)': q.avgScore, Submisi: q.submissionCount }))}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" fontSize={11} />
+                  <YAxis fontSize={12} />
+                  <Tooltip />
+                  <Legend />
+                  <Bar dataKey="Rata-rata (%)" fill="#2563eb" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+
           {/* Scatter Chart: Duration vs Score anomaly check */}
           {(scatterData.normal.length > 0 || scatterData.flagged.length > 0) && (
             <div className="card p-5">
               <div className="mb-4">
-                <h3 className="text-base font-bold text-gray-900">Analisis Durasi vs Skor Quiz (Deteksi Anomali)</h3>
+                <h3 className="text-base font-bold text-gray-900">Analisis Durasi vs Skor Quiz (Deteksi Anomali Adil Per Quiz)</h3>
                 <p className="text-xs text-gray-500">
-                  Titik merah menandakan quiz selesai sangat cepat (&lt; {FAST_SUBMISSION_THRESHOLD_MIN} menit) namun skor ≥ 70% — perlu ditinjau dosen.
+                  Titik merah dibandingkan terhadap <strong>batas kewajaran masing-masing quiz</strong> (jumlah soal &amp; median durasi kelas), bukan disamaratakan.
                 </p>
               </div>
               <ResponsiveContainer width="100%" height={270}>
@@ -801,7 +1061,7 @@ export default function GradesAnalyticsPanel({
               <p className="text-xs font-semibold text-red-600 uppercase">Risiko Tinggi / Indikasi Curiga</p>
               <p className="text-2xl font-bold text-gray-900 mt-1">{metrics.flaggedCount}</p>
               <p className="text-xs text-gray-500 mt-1">
-                Pengerjaan &lt; {FAST_SUBMISSION_THRESHOLD_MIN} menit (skor tinggi) atau pelanggaran tab/jendela.
+                Dievaluasi adil per quiz (di bawah batas durasi wajar quiz terkait atau pelanggaran tab/jendela).
               </p>
             </div>
             <div className="card p-4 border-l-4 border-amber-500">
