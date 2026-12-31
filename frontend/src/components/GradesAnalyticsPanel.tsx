@@ -21,6 +21,8 @@ import {
   Legend,
   Cell
 } from 'recharts';
+import { exportGradesWorkbook } from '@/lib/excelExport';
+import toast from 'react-hot-toast';
 
 export interface StudentGradeRecord {
   id: string;
@@ -540,69 +542,32 @@ export default function GradesAnalyticsPanel({
     });
   }, [enrichedStudents, searchQuery, filterMode, sortMode]);
 
-  const handleExportCSV = () => {
-    const headers = [
-      'Peringkat',
-      'Nama',
-      'Email',
-      'Rata-rata (%)',
-      'Grade',
-      'Total Quiz',
-      'Rata-rata Quiz (%)',
-      'Total Tugas',
-      'Rata-rata Tugas (%)',
-      'Status Diskusi AI',
-      'Jumlah Sesi AI',
-      'Rata-rata Durasi (menit)',
-      'Status Risiko',
-      'Catatan Peringatan'
-    ];
+  const [exporting, setExporting] = useState(false);
 
-    const rows = enrichedStudents.map((s) => [
-      s.rank,
-      s.name,
-      s.email,
-      s.averageScore,
-      s.gradeLetter,
-      s.totalQuizzes,
-      s.quizAvg,
-      s.totalAssignments,
-      s.assignmentAvg,
-      s.aiStatus === 'done'
-        ? 'Sudah Diskusi AI'
-        : s.aiStatus === 'pending'
-          ? 'Belum Diskusi AI'
-          : s.aiStatus === 'perfect'
-            ? 'Sempurna'
-            : 'Belum Ikut Quiz',
-      s.aiChatCount,
-      s.avgDurationMinutes ?? '-',
-      s.riskLevel === 'high' ? 'Tinggi' : s.riskLevel === 'medium' ? 'Perlu Perhatian' : 'Normal',
-      s.riskReasons.join('; ') || '-'
-    ]);
-
-    const csv = [headers, ...rows]
-      .map((row) =>
-        row
-          .map((cell) => {
-            const val = String(cell ?? '');
-            return val.includes(',') || val.includes('"') || val.includes('\n')
-              ? `"${val.replace(/"/g, '""')}"`
-              : val;
-          })
-          .join(',')
-      )
-      .join('\n');
-
-    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `Laporan_Grades_Analytics_${new Date().toISOString().split('T')[0]}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+  const handleExportExcel = async () => {
+    setExporting(true);
+    try {
+      const scopeLabel = selectedQuizMeta ? selectedQuizMeta.title : 'Gabungan Semua Quiz';
+      const exportQuizzes = selectedQuizMeta ? [selectedQuizMeta] : quizList;
+      await exportGradesWorkbook({
+        scopeLabel,
+        students: enrichedStudents,
+        quizzes: exportQuizzes,
+        metrics: {
+          totalStudents: metrics.totalStudents,
+          avgClassScore: metrics.avgClassScore,
+          passRate: metrics.passRate,
+          aiDiscussedCount: metrics.aiDiscussedCount,
+          flaggedCount: metrics.flaggedCount
+        }
+      });
+      toast.success('File Excel Pivot (.xlsx) berhasil diekspor!');
+    } catch (error) {
+      console.error('Export Excel error:', error);
+      toast.error('Gagal mengekspor file Excel');
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -694,13 +659,14 @@ export default function GradesAnalyticsPanel({
           </div>
 
           <button
-            onClick={handleExportCSV}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 transition-colors"
+            onClick={handleExportExcel}
+            disabled={exporting}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 disabled:opacity-50 transition-colors"
           >
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
             </svg>
-            Export CSV
+            {exporting ? 'Menyiapkan Excel...' : 'Export Excel (.xlsx)'}
           </button>
         </div>
       </div>

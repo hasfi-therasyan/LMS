@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { apiClient } from '@/lib/api';
+import { exportAssignmentsWorkbook } from '@/lib/excelExport';
 import toast from 'react-hot-toast';
 import PDFViewer from './PDFViewer';
 
@@ -131,71 +132,37 @@ export default function ViewAssignmentsModal({
     toast.success('Download started');
   };
 
-  const handleExportToExcel = () => {
+  const handleExportToExcel = async () => {
     try {
-      // Prepare data for export
-      const exportData: any[] = [];
-      
-      // Add header row
-      exportData.push([
-        'No',
-        'Student Name',
-        'Email',
-        'NIM',
-        'File Name',
-        'Upload Date',
-        'Grade',
-        'Feedback',
-        'Graded Date'
-      ]);
+      const rows: Array<{
+        name: string;
+        email: string;
+        nim: string;
+        fileName: string;
+        uploadedAt: string;
+        grade: number | null;
+        feedback: string;
+        gradedAt: string;
+      }> = [];
 
-      // Add data rows
-      let rowNumber = 1;
-      filteredGroupedAssignments.forEach(([key, studentAssignments]) => {
+      filteredGroupedAssignments.forEach(([, studentAssignments]) => {
         const student = studentAssignments[0].profiles;
-        
         studentAssignments.forEach((assignment) => {
-          exportData.push([
-            rowNumber++,
-            student.full_name || '',
-            student.email || '',
-            assignment.nim || '',
-            assignment.file_name || '',
-            new Date(assignment.uploaded_at).toLocaleString() || '',
-            assignment.grade !== null ? assignment.grade : 'Not Graded',
-            assignment.feedback || '',
-            assignment.graded_at ? new Date(assignment.graded_at).toLocaleString() : ''
-          ]);
+          rows.push({
+            name: student.full_name || '',
+            email: student.email || '',
+            nim: assignment.nim || '',
+            fileName: assignment.file_name || '',
+            uploadedAt: new Date(assignment.uploaded_at).toLocaleString('id-ID') || '',
+            grade: assignment.grade !== null ? Number(assignment.grade) : null,
+            feedback: assignment.feedback || '',
+            gradedAt: assignment.graded_at ? new Date(assignment.graded_at).toLocaleString('id-ID') : ''
+          });
         });
       });
 
-      // Convert to CSV format
-      const csvContent = exportData.map(row => {
-        return row.map((cell: any) => {
-          // Escape quotes and wrap in quotes if contains comma, quote, or newline
-          const cellStr = String(cell || '');
-          if (cellStr.includes(',') || cellStr.includes('"') || cellStr.includes('\n')) {
-            return `"${cellStr.replace(/"/g, '""')}"`;
-          }
-          return cellStr;
-        }).join(',');
-      }).join('\n');
-
-      // Add BOM for Excel UTF-8 support
-      const BOM = '\uFEFF';
-      const blob = new Blob([BOM + csvContent], { type: 'text/csv;charset=utf-8;' });
-      
-      // Create download link
-      const link = document.createElement('a');
-      const url = URL.createObjectURL(blob);
-      link.href = url;
-      link.download = `Assignments_${jobsheetName.replace(/[^a-z0-9]/gi, '_')}_${new Date().toISOString().split('T')[0]}.csv`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-      
-      toast.success('Excel file exported successfully!');
+      await exportAssignmentsWorkbook({ jobsheetName, rows });
+      toast.success('File Excel (.xlsx) berhasil diekspor!');
     } catch (error: any) {
       console.error('Export error:', error);
       toast.error('Failed to export to Excel');

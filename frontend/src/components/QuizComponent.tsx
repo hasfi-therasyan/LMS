@@ -9,6 +9,7 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { apiClient } from '@/lib/api';
+import { getSecondsUntilWIBEnd, formatCountdown } from '@/lib/quizSchedule';
 import toast from 'react-hot-toast';
 import AIChatbot from './AIChatbot';
 
@@ -32,6 +33,8 @@ interface Quiz {
   id: string;
   title: string;
   description: string;
+  start_time?: string | null;
+  end_time?: string | null;
   questions: Question[];
   alreadySubmitted?: boolean;
   submission?: QuizSubmission;
@@ -83,6 +86,8 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
   const [lastViolationReason, setLastViolationReason] = useState<string>('');
   const [isDuplicateTab, setIsDuplicateTab] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
+  const autoSubmitTriggeredByTimerRef = useRef(false);
 
   const answersRef = useRef<Record<string, string>>({});
   const quizRef = useRef<Quiz | null>(null);
@@ -144,7 +149,7 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
     }));
   };
 
-  const submitQuizAnswers = useCallback(async (forceAutoSubmit = false) => {
+  const submitQuizAnswers = useCallback(async (forceAutoSubmit = false, reason: 'violation' | 'time_up' = 'violation') => {
     const currentQuiz = quizRef.current;
     if (!currentQuiz || currentQuiz.alreadySubmitted || submittingRef.current || submittedRef.current) {
       return;
@@ -186,9 +191,12 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
       }
 
       if (forceAutoSubmit) {
-        toast.error('Quiz otomatis dikumpulkan karena melebihi batas pelanggaran berpindah tab/jendela.', {
-          duration: 6000
-        });
+        toast.error(
+          reason === 'time_up'
+            ? 'Waktu quiz telah berakhir! Jawaban Anda otomatis dikumpulkan.'
+            : 'Quiz otomatis dikumpulkan karena melebihi batas pelanggaran berpindah tab/jendela.',
+          { duration: 6000 }
+        );
       } else {
         toast.success('Quiz submitted successfully!');
       }
@@ -230,6 +238,30 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
 
   // Single-tab lock & anti-tab/window switching enforcement while quiz is in progress
   const isQuizActive = Boolean(!loading && quiz && !submitted && !quiz.alreadySubmitted);
+
+  // Live countdown timer toward admin-configured end_time (WIB).
+  // Only shown and active when quiz.end_time is set by admin.
+  useEffect(() => {
+    if (!isQuizActive || !quiz?.end_time) {
+      setRemainingSeconds(null);
+      return;
+    }
+
+    autoSubmitTriggeredByTimerRef.current = false;
+
+    const tick = () => {
+      const secs = getSecondsUntilWIBEnd(quiz.start_time, quiz.end_time);
+      setRemainingSeconds(secs);
+      if (secs !== null && secs <= 0 && !autoSubmitTriggeredByTimerRef.current && !submittedRef.current) {
+        autoSubmitTriggeredByTimerRef.current = true;
+        submitQuizAnswers(true, 'time_up');
+      }
+    };
+
+    tick();
+    const interval = window.setInterval(tick, 1000);
+    return () => window.clearInterval(interval);
+  }, [isQuizActive, quiz?.start_time, quiz?.end_time, submitQuizAnswers]);
 
   useEffect(() => {
     if (!isQuizActive) return;
@@ -736,7 +768,24 @@ export default function QuizComponent({ quizId }: { quizId: string }) {
       </div>
 
       <div className="bg-white rounded-lg shadow-md p-6 mb-6">
-        <h1 className="text-3xl font-bold mb-2">{quiz.title}</h1>
+        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 mb-2">
+          <h1 className="text-3xl font-bold">{quiz.title}</h1>
+          {quiz.end_time && remainingSeconds !== null && (
+            <div className={`shrink-0 px-3.5 py-2 rounded-lg border flex items-center gap-2 text-sm font-bold ${
+              remainingSeconds <= 300
+                ? 'bg-red-50 border-red-300 text-red-700 animate-pulse'
+                : 'bg-blue-50 border-blue-200 text-blue-800'
+            }`}>
+              <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              <div className="leading-tight">
+                <p className="text-[10px] font-medium opacity-80">Sisa waktu (s/d {quiz.end_time} WIB)</p>
+                <p className="font-mono text-base">{formatCountdown(remainingSeconds)}</p>
+              </div>
+            </div>
+          )}
+        </div>
         {quiz.description && (
           <p className="text-gray-600 mb-6">{quiz.description}</p>
         )}

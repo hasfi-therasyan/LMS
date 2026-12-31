@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { apiClient } from '@/lib/api';
+import { exportQuizSubmissionsWorkbook } from '@/lib/excelExport';
 import toast from 'react-hot-toast';
 
 interface Submission {
@@ -67,71 +68,13 @@ export default function QuizSubmissionsModal({
     }
   };
 
-  const handleExportToExcel = () => {
+  const handleExportToExcel = async () => {
     try {
-      // Prepare data for export
-      const exportData: any[] = [];
-      
-      // Add header row
-      exportData.push([
-        'No',
-        'Student Name',
-        'Email',
-        'Score',
-        'Total Points',
-        'Percentage',
-        'Submitted Date',
-        'Correct Answers',
-        'Total Questions'
-      ]);
-
-      // Add data rows
-      let rowNumber = 1;
-      filteredSubmissions.forEach((submission) => {
-        const correctCount = submission.answers.filter(a => a.is_correct).length;
-        const totalQuestions = submission.answers.length;
-        const percentage = Math.round((submission.score / submission.total_points) * 100);
-        
-        exportData.push([
-          rowNumber++,
-          submission.profiles.full_name || '',
-          submission.profiles.email || '',
-          submission.score,
-          submission.total_points,
-          `${percentage}%`,
-          new Date(submission.submitted_at).toLocaleString(),
-          correctCount,
-          totalQuestions
-        ]);
+      await exportQuizSubmissionsWorkbook({
+        quizTitle,
+        submissions: filteredSubmissions
       });
-
-      // Convert to CSV format
-      const csvContent = exportData.map(row => {
-        return row.map((cell: any) => {
-          // Escape quotes and wrap in quotes if contains comma, quote, or newline
-          const cellStr = String(cell || '');
-          if (cellStr.includes(',') || cellStr.includes('"') || cellStr.includes('\n')) {
-            return `"${cellStr.replace(/"/g, '""')}"`;
-          }
-          return cellStr;
-        }).join(',');
-      }).join('\n');
-
-      // Add BOM for Excel UTF-8 support
-      const BOM = '\uFEFF';
-      const blob = new Blob([BOM + csvContent], { type: 'text/csv;charset=utf-8;' });
-      
-      // Create download link
-      const link = document.createElement('a');
-      const url = URL.createObjectURL(blob);
-      link.href = url;
-      link.download = `Quiz_Submissions_${quizTitle.replace(/[^a-z0-9]/gi, '_')}_${new Date().toISOString().split('T')[0]}.csv`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-      
-      toast.success('Excel file exported successfully!');
+      toast.success('File Excel Pivot (.xlsx) berhasil diekspor!');
     } catch (error: any) {
       console.error('Export error:', error);
       toast.error('Failed to export to Excel');

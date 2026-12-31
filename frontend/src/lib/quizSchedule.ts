@@ -118,3 +118,66 @@ export function evaluateQuizSchedule(
     label
   };
 }
+
+/**
+ * Compute remaining seconds until end_time (WIB / Asia/Jakarta).
+ * Returns null if no valid schedule is configured.
+ * Handles both same-day (08:00–10:00) and overnight (22:00–02:00) windows.
+ */
+export function getSecondsUntilWIBEnd(
+  startTime?: string | null,
+  endTime?: string | null,
+  now: Date = new Date()
+): number | null {
+  const startMin = parseHHMMToMinutes(startTime);
+  const endMin = parseHHMMToMinutes(endTime);
+  if (endMin === null) return null;
+
+  try {
+    const formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    });
+    const parts = formatter.formatToParts(now);
+    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    const s = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
+    const nowSec = (h === 24 ? 0 : h) * 3600 + m * 60 + s;
+    const endSec = endMin * 60;
+
+    if (startMin !== null && startMin > endMin) {
+      // Overnight window: if currently >= startMin, end is next day
+      if (nowSec >= startMin * 60) {
+        return 24 * 3600 - nowSec + endSec;
+      }
+      return Math.max(0, endSec - nowSec);
+    }
+
+    return Math.max(0, endSec - nowSec);
+  } catch {
+    const wibDate = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+    const nowSec =
+      wibDate.getUTCHours() * 3600 + wibDate.getUTCMinutes() * 60 + wibDate.getUTCSeconds();
+    const endSec = endMin * 60;
+    if (startMin !== null && startMin > endMin && nowSec >= startMin * 60) {
+      return 24 * 3600 - nowSec + endSec;
+    }
+    return Math.max(0, endSec - nowSec);
+  }
+}
+
+export function formatCountdown(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}

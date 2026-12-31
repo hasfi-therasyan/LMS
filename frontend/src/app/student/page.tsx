@@ -35,6 +35,8 @@ interface Quiz {
   title: string;
   description: string;
   class_id: string;
+  start_time?: string | null;
+  end_time?: string | null;
   classes: {
     name: string;
     code: string;
@@ -792,6 +794,14 @@ export default function StudentDashboard() {
                   </div>
                   <h3 className="text-lg font-bold text-gray-900 mb-2">{quiz.title}</h3>
                   <p className="text-xs text-gray-500 mb-3 font-medium">{quiz.classes?.name || 'No class'}</p>
+                  {quiz.end_time && (
+                    <div className="mb-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-xs font-medium text-amber-800">
+                      <svg className="w-3.5 h-3.5 text-amber-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      <span>Tersedia s/d {quiz.end_time} WIB</span>
+                    </div>
+                  )}
                   {quiz.description && (
                     <p className="text-sm text-gray-600 mb-4 line-clamp-2">{quiz.description}</p>
                   )}
