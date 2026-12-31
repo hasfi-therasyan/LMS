@@ -220,9 +220,18 @@ export default function GradesAnalyticsPanel({
 
   const selectedQuizMeta = selectedQuizId === 'all' ? null : quizMetaMap.get(selectedQuizId) || null;
 
-  // 2. Scope submissions & evaluate fairness PER QUIZ
+  // 2. Scope submissions & evaluate fairness PER QUIZ (ONLY students who actually submitted quiz)
   const enrichedStudents = useMemo<EnrichedStudent[]>(() => {
-    const mapped = studentGrades.map((s) => {
+    const participants = studentGrades.filter((s) => {
+      if (selectedQuizId === 'all') {
+        return (s.quizSubmissions || []).length > 0;
+      }
+      return (s.quizSubmissions || []).some(
+        (sub: any) => (sub.quiz_id || sub.quizzes?.id) === selectedQuizId
+      );
+    });
+
+    const mapped = participants.map((s) => {
       const scopedQuizSubs =
         selectedQuizId === 'all'
           ? s.quizSubmissions
@@ -481,8 +490,7 @@ export default function GradesAnalyticsPanel({
     return [
       { name: 'Sudah Diskusi AI', value: counts.done },
       { name: 'Belum Diskusi AI', value: counts.pending },
-      { name: 'Sempurna (Tanpa Salah)', value: counts.perfect },
-      { name: 'Belum Ikut Quiz', value: counts.none }
+      { name: 'Sempurna (Tanpa Salah)', value: counts.perfect }
     ].filter((d) => d.value > 0);
   }, [enrichedStudents]);
 
@@ -674,9 +682,9 @@ export default function GradesAnalyticsPanel({
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="card p-4">
-          <p className="text-xs text-gray-500">Total Mahasiswa</p>
+          <p className="text-xs text-gray-500">Peserta Quiz</p>
           <p className="text-2xl font-bold text-gray-900 mt-1">{metrics.totalStudents}</p>
-          <p className="text-xs text-gray-500 mt-1">{metrics.activeCount} aktif</p>
+          <p className="text-xs text-gray-500 mt-1">Sudah mengerjakan</p>
         </div>
         <div className="card p-4">
           <p className="text-xs text-gray-500">Rata-rata Kelas</p>
